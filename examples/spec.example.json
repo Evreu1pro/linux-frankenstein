@@ -1,0 +1,49 @@
+{
+  "base": {
+    "license": "GPL-2.0",
+    "name": "Buildroot",
+    "source_url": "https://buildroot.org/"
+  },
+  "device": {
+    "arch": "x86_64",
+    "name": "generic-x86_64-mini-pc",
+    "ram_mb": 2048,
+    "storage_mb": 8192
+  },
+  "goal": {
+    "priorities": [
+      "boot-reliability",
+      "small-image",
+      "ssh-access"
+    ],
+    "summary": "Minimal local-first home server image"
+  },
+  "limits": {
+    "build_timeout_s": 1800,
+    "image_max_mb": 1024
+  },
+  "modules": [
+    {
+      "action": "include",
+      "name": "e1000e",
+      "reason": "Wired Ethernet support for the target device"
+    },
+    {
+      "action": "exclude",
+      "name": "bluetooth",
+      "reason": "Not required for the stated goal"
+    }
+  ],
+  "packages": [
+    "openssh-server",
+    "ca-certificates"
+  ],
+  "risk": {
+    "brick_acknowledged": false,
+    "write_target": "none"
+  },
+  "schema_version": 1,
+  "services": [
+    "ssh"
+  ]
+}

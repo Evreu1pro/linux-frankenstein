@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "device": {
+    "name": "old-x86_64-mini-pc",
+    "arch": "x86_64",
+    "ram_mb": 2048,
+    "storage_mb": 8192
+  },
+  "goal": {
+    "summary": "Minimal headless x86_64 home server for wired Ethernet file exchange and SSH access, with no telemetry and no Bluetooth.",
+    "priorities": [
+      "low-ram-footprint",
+      "minimal-storage-image",
+      "wired-ethernet-only",
+      "ssh-access",
+      "no-telemetry",
+      "no-bluetooth"
+    ]
+  },
+  "base": {
+    "name": "alpine",
+    "source_url": "https://alpinelinux.org",
+    "license": "GPL-2.0"
+  },
+  "modules": [
+    {
+      "name": "bluez",
+      "action": "exclude",
+      "reason": "user requested no bluetooth"
+    },
+    {
+      "name": "telemetry",
+      "action": "exclude",
+      "reason": "user requested no telemetry"
+    },
+    {
+      "name": "desktop-environment",
+      "action": "exclude",
+      "reason": "minimal server requires no graphical interface"
+    },
+    {
+      "name": "network-manager",
+      "action": "exclude",
+      "reason": "wired ethernet only, static network configuration is lighter"
+    },
+    {
+      "name": "kernel-firmware",
+      "action": "include",
+      "reason": "x86_64 hardware support for mini-pc"
+    }
+  ],
+  "services": [
+    "ssh"
+  ],
+  "packages": [
+    "dropbear"
+  ],
+  "limits": {
+    "image_max_mb": 1024,
+    "build_timeout_s": 1800
+  },
+  "risk": {
+    "brick_acknowledged": false,
+    "write_target": "none"
+  }
+}

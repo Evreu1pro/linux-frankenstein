@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "device": {
+    "name": "old-x86_64-mini-pc",
+    "arch": "x86_64",
+    "ram_mb": 2048,
+    "storage_mb": 8192
+  },
+  "goal": {
+    "summary": "Minimal Alpine Linux home server for wired-Ethernet file exchange with a phone via SSH/SFTP, with no telemetry and no Bluetooth.",
+    "priorities": [
+      "minimal footprint",
+      "wired ethernet file exchange",
+      "ssh access",
+      "no telemetry",
+      "no bluetooth",
+      "low memory use"
+    ]
+  },
+  "base": {
+    "name": "alpine",
+    "source_url": "https://alpinelinux.org",
+    "license": "MIT"
+  },
+  "modules": [
+    {
+      "name": "minimal-base",
+      "action": "include",
+      "reason": "Provides a small base system suitable for 2 GB RAM and 8 GB storage."
+    },
+    {
+      "name": "wired-ethernet",
+      "action": "include",
+      "reason": "Required for phone file exchange over wired Ethernet."
+    },
+    {
+      "name": "openssh-sftp",
+      "action": "include",
+      "reason": "Provides SSH access and SFTP/SCP file transfer without extra file-sharing daemons."
+    },
+    {
+      "name": "bluetooth",
+      "action": "exclude",
+      "reason": "User explicitly requested no Bluetooth."
+    },
+    {
+      "name": "telemetry",
+      "action": "exclude",
+      "reason": "User explicitly requested no telemetry."
+    },
+    {
+      "name": "wifi",
+      "action": "exclude",
+      "reason": "Not needed for wired Ethernet-only server."
+    },
+    {
+      "name": "desktop",
+      "action": "exclude",
+      "reason": "Unneeded and would increase footprint."
+    }
+  ],
+  "services": [
+    "ssh"
+  ],
+  "packages": [
+    "openssh",
+    "iproute2",
+    "e2fsprogs",
+    "ca-certificates"
+  ],
+  "limits": {
+    "image_max_mb": 1024,
+    "build_timeout_s": 1800
+  },
+  "risk": {
+    "brick_acknowledged": false,
+    "write_target": "none"
+  }
+}

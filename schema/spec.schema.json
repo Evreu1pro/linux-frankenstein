@@ -1,0 +1,196 @@
+{
+  "$id": "https://example.invalid/linux-frankenstein/spec.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "base": {
+      "additionalProperties": false,
+      "properties": {
+        "license": {
+          "type": "string",
+          "enum": [
+            "GPL-2.0",
+            "GPL-3.0",
+            "LGPL-2.1",
+            "MIT",
+            "Apache-2.0",
+            "BSD-2-Clause",
+            "BSD-3-Clause",
+            "MPL-2.0"
+          ]
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "source_url": {
+          "pattern": "^https://[^\\s]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "source_url",
+        "license"
+      ],
+      "type": "object"
+    },
+    "device": {
+      "additionalProperties": false,
+      "properties": {
+        "arch": {
+          "enum": [
+            "x86_64",
+            "aarch64",
+            "armv7"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "ram_mb": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 65536
+        },
+        "storage_mb": {
+          "type": "integer",
+          "minimum": 256,
+          "maximum": 1048576
+        }
+      },
+      "required": [
+        "name",
+        "arch",
+        "ram_mb",
+        "storage_mb"
+      ],
+      "type": "object"
+    },
+    "goal": {
+      "additionalProperties": false,
+      "properties": {
+        "priorities": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "summary": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "summary",
+        "priorities"
+      ],
+      "type": "object"
+    },
+    "limits": {
+      "additionalProperties": false,
+      "properties": {
+        "build_timeout_s": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 7200
+        },
+        "image_max_mb": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "image_max_mb",
+        "build_timeout_s"
+      ],
+      "type": "object"
+    },
+    "modules": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "include",
+              "exclude"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "action",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "packages": {
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    },
+    "risk": {
+      "additionalProperties": false,
+      "properties": {
+        "brick_acknowledged": {
+          "type": "boolean"
+        },
+        "write_target": {
+          "enum": [
+            "none",
+            "usb-user-selected"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "brick_acknowledged",
+        "write_target"
+      ],
+      "type": "object"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "services": {
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "schema_version",
+    "device",
+    "goal",
+    "base",
+    "modules",
+    "services",
+    "packages",
+    "limits",
+    "risk"
+  ],
+  "title": "Linux Frankenstein build specification",
+  "type": "object"
+}

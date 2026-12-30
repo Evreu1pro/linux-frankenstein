@@ -1,0 +1,12 @@
+[package]
+name = "validator"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "validator"
+path = "src/main.rs"
+
+# No external crates on purpose: std only, builds fully offline
+# with either `cargo build --release` or a single `rustc -O src/main.rs`.
+[dependencies]

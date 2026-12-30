@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "device": {
+    "name": "Old laptop",
+    "arch": "x86_64",
+    "ram_mb": 2048,
+    "storage_mb": 16384
+  },
+  "goal": {
+    "summary": "Lightweight home server",
+    "priorities": [
+      "stability",
+      "small image"
+    ]
+  },
+  "base": {
+    "name": "alpine",
+    "source_url": "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz",
+    "license": "MIT"
+  },
+  "modules": [
+    {
+      "name": "wifi",
+      "action": "exclude",
+      "reason": "wired only"
+    },
+    {
+      "name": "usb-storage",
+      "action": "include",
+      "reason": "external disk"
+    }
+  ],
+  "services": [
+    "sshd",
+    "chronyd"
+  ],
+  "packages": [
+    "openssh",
+    "htop",
+    "python3"
+  ],
+  "limits": {
+    "image_max_mb": 1024,
+    "build_timeout_s": 1800
+  },
+  "risk": {
+    "brick_acknowledged": false,
+    "write_target": "usb-user-selected"
+  }
+}
