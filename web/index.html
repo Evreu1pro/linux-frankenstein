@@ -544,6 +544,9 @@ Run inside the unzipped bundle folder:
     python build.py --iso    also out/frankenstein.iso (bootable ISO
                              for tools that only accept ISO images;
                              first run downloads the kernel, ~9 MB)
+    python build.py --iso32  32-bit variant out/frankenstein-32.iso
+                             for i686 VMs that reject the x86-64
+                             kernel; first run downloads ~7 MB
 
 Checks the bundle (expiry + spec hash), validates the spec with the
 basic rules, packs a deterministic initramfs (newc cpio.gz) with the
@@ -713,8 +716,10 @@ def write_newc_cpio(entries):
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    want_iso = "--iso" in sys.argv[1:]
-    args = [a for a in sys.argv[1:] if a not in ("--ignore-expiry", "--iso")]
+    want_iso32 = "--iso32" in sys.argv[1:]
+    want_iso = want_iso32 or "--iso" in sys.argv[1:]
+    args = [a for a in sys.argv[1:]
+            if a not in ("--ignore-expiry", "--iso", "--iso32")]
     root = Path(args[0]) if args else Path(__file__).resolve().parent
 
     code, bundle, spec_bytes = check_bundle(root)
@@ -734,11 +739,13 @@ def main():
     print("spec verdict: valid (basic rules; full gate is the Rust validator)")
 
     helper = root / "helper"
+    suffix = "32" if want_iso32 else ""
     init_bytes = agent_bytes = None
-    for label, path in (("init", helper / "init"),
-                        ("frankenstein-agent", helper / "frankenstein-agent")):
+    for label, path in (("init" + suffix, helper / ("init" + suffix)),
+                        ("frankenstein-agent" + suffix,
+                         helper / ("frankenstein-agent" + suffix))):
         if path.is_file():
-            if label == "init":
+            if label.startswith("init"):
                 init_bytes = path.read_bytes()
             else:
                 agent_bytes = path.read_bytes()
@@ -746,8 +753,8 @@ def main():
             print("warning: helper/%s missing, image will not contain it"
                   % label, file=sys.stderr)
     if init_bytes is None:
-        print("BUILD FAILED: helper/init is missing, nothing to boot.",
-              file=sys.stderr)
+        print("BUILD FAILED: helper/init%s is missing, nothing to boot."
+              % suffix, file=sys.stderr)
         print("Download the bundle again from the web page.", file=sys.stderr)
         return 2
 
@@ -823,7 +830,9 @@ def main():
         encoding="utf-8")
 
     smoke = "skipped (no qemu-system-x86_64 + vmlinuz next to the bundle)"
-    qemu = shutil.which("qemu-system-x86_64")
+    if want_iso32:
+        smoke = "skipped (32-bit image; boot the ISO to test)"
+    qemu = None if want_iso32 else shutil.which("qemu-system-x86_64")
     kernel = next((p for p in (root / "vmlinuz", root / "kernel")
                    if p.is_file()), None)
     if qemu and kernel:
@@ -882,8 +891,9 @@ def main():
               file=sys.stderr)
         return 3
     if want_iso:
-        return build_iso_image(root, out, image)
-    print("  iso:    not built (add --iso for out/frankenstein.iso)")
+        return build_iso_image(root, out, image, arch32=want_iso32)
+    print("  iso:    not built (add --iso for out/frankenstein.iso,")
+    print("          --iso32 for a 32-bit VM: out/frankenstein-32.iso)")
     return 0
 
 
@@ -914,6 +924,16 @@ ISO_PACKAGES = [
      "f7e4ead7fdfe5cb6117d8d2485d75e53570a8cf680c81a432f92c1774f878875",
      "usr/lib/syslinux/modules/bios/ldlinux.c32"),
 ]
+# 32-bit variant for i686 VMs: Debian bookworm i386 installer kernel
+# 6.1.0-50-686 from the same dated snapshot; isolinux is arch-neutral.
+ISO_PACKAGES32 = [
+    ("vmlinuz-6.1.0-50-686",
+     "https://snapshot.debian.org/archive/debian/20260801T000000Z/"
+     "dists/bookworm/main/installer-i386/current/images/netboot/"
+     "debian-installer/i386/linux",
+     "c77cd9c37609b8b1b1cdfbb91b644a44d606d3d75da8656a0c79635be0b89c21",
+     None),
+] + ISO_PACKAGES[1:]
 ISO_SECTOR = 2048
 
 
@@ -943,14 +963,14 @@ def _deb_member(deb_bytes, want_path):
     raise ValueError(want_path + " not found in .deb")
 
 
-def _fetch_pinned(root, cache):
+def _fetch_pinned(root, cache, packages=None):
     """Return {want_path: bytes} from cache or pinned downloads."""
     import os
     import urllib.request
     cache.mkdir(parents=True, exist_ok=True)
     offline = os.environ.get("FRANKENSTEIN_OFFLINE") == "1"
     out = {}
-    for filename, url, sha, want in ISO_PACKAGES:
+    for filename, url, sha, want in (packages or ISO_PACKAGES):
         cached = cache / filename
         data = None
         if cached.is_file():
@@ -1158,19 +1178,22 @@ def build_iso_bytes(files, boot_path, volume_id="FRANKENSTEIN"):
     return bytes(iso)
 
 
-def build_iso_image(root, out, image_bytes):
-    """Second variant for tools that only accept an ISO image."""
+def build_iso_image(root, out, image_bytes, arch32=False):
+    """Second variant for tools that only accept an ISO image.
+    arch32: i386 kernel + 32-bit initramfs for i686 VMs."""
+    kernel_name = "vmlinuz32" if arch32 else "vmlinuz"
     manual = {name: root / name
-              for name in ("vmlinuz", "isolinux.bin", "ldlinux.c32")}
+              for name in (kernel_name, "isolinux.bin", "ldlinux.c32")}
     if all(p.is_file() for p in manual.values()):
         print("iso: using manual vmlinuz / isolinux.bin / ldlinux.c32 "
               "next to build.py")
-        kernel = manual["vmlinuz"].read_bytes()
+        kernel = manual[kernel_name].read_bytes()
         isolinux = manual["isolinux.bin"].read_bytes()
         ldlinux = manual["ldlinux.c32"].read_bytes()
     else:
         try:
-            got = _fetch_pinned(root, out / "cache")
+            got = _fetch_pinned(root, out / "cache",
+                                ISO_PACKAGES32 if arch32 else ISO_PACKAGES)
         except Exception as e:
             print("ISO FAILED: %s" % e, file=sys.stderr)
             print("The initramfs above is already built. For the ISO, "
@@ -1178,13 +1201,15 @@ def build_iso_image(root, out, image_bytes):
                   "downloads the kernel, about 9 MB, into out/cache), "
                   "or put these three files next to build.py yourself:",
                   file=sys.stderr)
-            print("  vmlinuz       (Ubuntu noble kernel, e.g. "
-                  "vmlinuz-6.8.0-163-generic renamed)", file=sys.stderr)
+            print("  %s       (Debian bookworm %s kernel renamed)"
+                  % (kernel_name, "i386" if arch32 else "amd64"),
+                  file=sys.stderr)
             print("  isolinux.bin  (from the isolinux package)",
                   file=sys.stderr)
             print("  ldlinux.c32   (from syslinux-common, bios modules)",
                   file=sys.stderr)
-            print("Then run: python build.py --iso", file=sys.stderr)
+            print("Then run: python build.py %s"
+                  % ("--iso32" if arch32 else "--iso"), file=sys.stderr)
             return 9
         kernel = got["kernel"]
         isolinux = got["usr/lib/ISOLINUX/isolinux.bin"]
@@ -1201,11 +1226,12 @@ def build_iso_image(root, out, image_bytes):
         "BOOT/VMLINUZ": kernel,
         "BOOT/INITRD.IMG": image_bytes,
     }, "ISOLINUX/ISOLINUX.BIN")
-    iso_path = out / "frankenstein.iso"
+    iso_path = out / ("frankenstein-32.iso" if arch32
+                      else "frankenstein.iso")
     iso_path.write_bytes(iso)
     print("")
     print("ISO OK")
-    print("  iso:    out/frankenstein.iso")
+    print("  iso:    out/" + iso_path.name)
     print("  size:   %d bytes (%.2f MB)"
           % (len(iso), len(iso) / (1024 * 1024)))
     print("  sha256: " + hashlib.sha256(iso).hexdigest())
@@ -1258,7 +1284,7 @@ async function sha256Hex(bytes){
   return [...new Uint8Array(d)].map(b=>b.toString(16).padStart(2,"0")).join("")}
  catch(e){return null}
 }
-function bundleInstructions(spec,bundle,helperOk){
+function bundleInstructions(spec,bundle,helperOk,helper32Ok){
  return `Linux Frankenstein - your personal bundle
 ==========================================
 
@@ -1279,8 +1305,14 @@ build.py          Local builder: validates the spec and packs the image.
 helper/init       Static PID 1 binary that boots inside the image.
 helper/frankenstein-agent
                   Static overlay agent, verifies services/modules at boot.
+helper/init32, helper/frankenstein-agent32
+                  32-bit variants for i686 virtual machines.
 INSTRUCTIONS.txt  This file.
-${helperOk?"":`
+${helper32Ok?"":`
+NOTE: the 32-bit helper binaries could not be downloaded when this
+bundle was assembled, so the --iso32 variant is NOT available in this
+bundle. Download the bundle again from the web page.
+`}${helperOk?"":`
 WARNING: the helper binaries could not be downloaded from the web page
 when this bundle was assembled, so build.py has nothing to pack and
 the build is NOT available in this bundle. Download the bundle again
@@ -1303,6 +1335,11 @@ What to do
    (isolinux + kernel + this initramfs). The first --iso run downloads
    the kernel and bootloader, about 9 MB, into out/cache with SHA256
    checks; later runs reuse the cache offline.
+6. VM says "This kernel requires an x86-64 CPU, but only detected an
+   i686 CPU"? Your VM is 32-bit. Use the 32-bit variant instead:
+      python build.py --iso32
+   It packs the 32-bit init/agent and writes out/frankenstein-32.iso
+   with a 32-bit kernel (first run downloads about 7 MB, then cache).
 
 Honest status
 -------------
@@ -1340,21 +1377,26 @@ async function buildBundle(spec){
   device:spec.device.name,goal:spec.goal.summary,
   ...(hash?{}:{spec_sha256_note:"unavailable: browser crypto.subtle missing (not a secure context)"})
  };
- const [initBin,agentBin]=await Promise.all(
-  [fetchHelper("init"),fetchHelper("frankenstein-agent")]);
+ const [initBin,agentBin,init32Bin,agent32Bin]=await Promise.all(
+  [fetchHelper("init"),fetchHelper("frankenstein-agent"),
+   fetchHelper("init32"),fetchHelper("frankenstein-agent32")]);
  const helperOk=!!(initBin&&agentBin);
+ const helper32Ok=!!(init32Bin&&agent32Bin);
  bundle.helper_included=helperOk;
+ bundle.helper32_included=helper32Ok;
  const files=[
   {name:"spec.json",data:specBytes},
   {name:"bundle.json",data:enc.encode(JSON.stringify(bundle,null,2)+"\n")},
-  {name:"INSTRUCTIONS.txt",data:enc.encode(bundleInstructions(spec,bundle,helperOk))},
+  {name:"INSTRUCTIONS.txt",data:enc.encode(bundleInstructions(spec,bundle,helperOk,helper32Ok))},
   {name:"verify_bundle.py",data:enc.encode(VERIFY_PY)},
   {name:"build.py",data:enc.encode(BUILD_PY)}
  ];
  if(initBin)files.push({name:"helper/init",data:initBin});
  if(agentBin)files.push({name:"helper/frankenstein-agent",data:agentBin});
+ if(init32Bin)files.push({name:"helper/init32",data:init32Bin});
+ if(agent32Bin)files.push({name:"helper/frankenstein-agent32",data:agent32Bin});
  const blob=makeZip(files);
- return {blob,bundle,filename:"frankenstein-bundle.zip",helperOk};
+ return {blob,bundle,filename:"frankenstein-bundle.zip",helperOk,helper32Ok};
 }
 function downloadBlob(blob,name){
  const a=document.createElement("a");
@@ -1372,7 +1414,7 @@ function bundleCard(m){
   <ol>
    <li>Unzip the bundle anywhere on your computer.</li>
    <li>Verify it: run <b>python3 verify_bundle.py .</b> inside the folder. It checks the spec hash and the 7-day expiry, no server involved.</li>
-   <li>Build it: run <b>python build.py</b> in the same folder. It validates the spec and packs <b>out/initramfs.cpio.gz</b>, printing BUILD OK with size and SHA-256. The helper binaries are inside the bundle under helper/. Only ISO accepted by your test program? Run <b>python build.py --iso</b> instead: it also writes <b>out/frankenstein.iso</b>, a bootable ISO. The first ISO run downloads the kernel, about 9 MB, then reuses the cache offline.</li>
+   <li>Build it: run <b>python build.py</b> in the same folder. It validates the spec and packs <b>out/initramfs.cpio.gz</b>, printing BUILD OK with size and SHA-256. The helper binaries are inside the bundle under helper/. Only ISO accepted by your test program? Run <b>python build.py --iso</b> instead: it also writes <b>out/frankenstein.iso</b>, a bootable ISO. The first ISO run downloads the kernel, about 9 MB, then reuses the cache offline. VM complains it needs an x86-64 CPU but only detected i686? Run <b>python build.py --iso32</b> for the 32-bit <b>out/frankenstein-32.iso</b>.</li>
   </ol>
   <div class="actions"><button class="btn primary" data-rebundle data-msg="${m.specMsg}">Download the bundle again</button></div>
  </div>`;
