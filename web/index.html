@@ -540,7 +540,10 @@ const BUILD_PY=`#!/usr/bin/env python3
 """Linux Frankenstein local builder: build the image from spec.json.
 
 Run inside the unzipped bundle folder:
-    python build.py
+    python build.py          initramfs only
+    python build.py --iso    also out/frankenstein.iso (bootable ISO
+                             for tools that only accept ISO images;
+                             first run downloads the kernel, ~9 MB)
 
 Checks the bundle (expiry + spec hash), validates the spec with the
 basic rules, packs a deterministic initramfs (newc cpio.gz) with the
@@ -710,7 +713,8 @@ def write_newc_cpio(entries):
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    args = [a for a in sys.argv[1:] if a != "--ignore-expiry"]
+    want_iso = "--iso" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a not in ("--ignore-expiry", "--iso")]
     root = Path(args[0]) if args else Path(__file__).resolve().parent
 
     code, bundle, spec_bytes = check_bundle(root)
@@ -877,6 +881,336 @@ def main():
         print("error: image exceeds limits.image_max_mb=%s" % image_max,
               file=sys.stderr)
         return 3
+    if want_iso:
+        return build_iso_image(root, out, image)
+    print("  iso:    not built (add --iso for out/frankenstein.iso)")
+    return 0
+
+
+
+# ---- ISO mode: bootable El Torito ISO, pure Python writer ----
+# Kernel + isolinux are too big for the bundle, so --iso downloads three
+# pinned Ubuntu noble packages once (SHA256 checked) into out/cache.
+# Manual fallback: put vmlinuz, isolinux.bin and ldlinux.c32 next to
+# build.py and no network is needed.
+ISO_PACKAGES = [
+    # Raw Debian bookworm installer kernel 6.1.0-50-amd64 from a dated
+    # snapshot (immutable URL). Ubuntu noble .deb was rejected: its
+    # data.tar.zst cannot be unpacked by stdlib Python on Windows.
+    ("vmlinuz-6.1.0-50-amd64",
+     "https://snapshot.debian.org/archive/debian/20260801T000000Z/"
+     "dists/bookworm/main/installer-amd64/current/images/netboot/"
+     "debian-installer/amd64/linux",
+     "d8808aa4ca188560da1e6d749dcb930c87a5fd8b11ebff1f3fa6d728af35203d",
+     None),
+    ("isolinux_6.04~git20190206.bf6db5b4+dfsg1-3_all.deb",
+     "http://deb.debian.org/debian/pool/main/s/syslinux/"
+     "isolinux_6.04~git20190206.bf6db5b4+dfsg1-3_all.deb",
+     "cb14af88adc2c3844976cd2de61571d2af94d2fb65c277fe4acf3dc8a5d25aae",
+     "usr/lib/ISOLINUX/isolinux.bin"),
+    ("syslinux-common_6.04~git20190206.bf6db5b4+dfsg1-3_all.deb",
+     "http://deb.debian.org/debian/pool/main/s/syslinux/"
+     "syslinux-common_6.04~git20190206.bf6db5b4+dfsg1-3_all.deb",
+     "f7e4ead7fdfe5cb6117d8d2485d75e53570a8cf680c81a432f92c1774f878875",
+     "usr/lib/syslinux/modules/bios/ldlinux.c32"),
+]
+ISO_SECTOR = 2048
+
+
+def _deb_member(deb_bytes, want_path):
+    """Extract one file from a .deb (ar archive + data.tar.*), stdlib only."""
+    import io
+    import tarfile
+    if not deb_bytes.startswith(b"!<arch>\\n"):
+        raise ValueError("not a .deb (ar) file")
+    pos = 8
+    data_tar = None
+    while pos + 60 <= len(deb_bytes):
+        header = deb_bytes[pos:pos + 60]
+        name = header[0:16].decode("ascii", "replace").strip()
+        size = int(header[48:58].decode("ascii", "replace").strip() or "0")
+        body = deb_bytes[pos + 60:pos + 60 + size]
+        if name.startswith("data.tar"):
+            data_tar = body
+            break
+        pos += 60 + size + (size % 2)
+    if data_tar is None:
+        raise ValueError("no data.tar in .deb")
+    with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:*") as tar:
+        for member in tar.getmembers():
+            if member.name.lstrip("./") == want_path:
+                return tar.extractfile(member).read()
+    raise ValueError(want_path + " not found in .deb")
+
+
+def _fetch_pinned(root, cache):
+    """Return {want_path: bytes} from cache or pinned downloads."""
+    import os
+    import urllib.request
+    cache.mkdir(parents=True, exist_ok=True)
+    offline = os.environ.get("FRANKENSTEIN_OFFLINE") == "1"
+    out = {}
+    for filename, url, sha, want in ISO_PACKAGES:
+        cached = cache / filename
+        data = None
+        if cached.is_file():
+            data = cached.read_bytes()
+            if hashlib.sha256(data).hexdigest() != sha:
+                print("cache file %s failed SHA256, re-downloading"
+                      % filename, file=sys.stderr)
+                data = None
+            else:
+                print("iso: using cached " + filename)
+        if data is None:
+            if offline:
+                raise RuntimeError(
+                    "offline mode and no valid cache for " + filename)
+            print("iso: downloading " + url)
+            with urllib.request.urlopen(url, timeout=180) as resp:
+                data = resp.read()
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != sha:
+                raise RuntimeError(
+                    "SHA256 mismatch for %s: expected %s, got %s; "
+                    "refusing to use it" % (filename, sha, digest))
+            cached.write_bytes(data)
+            print("iso: downloaded %s (%d bytes, SHA256 ok)"
+                  % (filename, len(data)))
+        out[want or "kernel"] = data if want is None else _deb_member(data, want)
+    return out
+
+
+def _both16(v):
+    import struct
+    return struct.pack("<H", v) + struct.pack(">H", v)
+
+
+def _both32(v):
+    import struct
+    return struct.pack("<I", v) + struct.pack(">I", v)
+
+
+def _dir_record(extent, size, name, is_dir):
+    n = name if isinstance(name, bytes) else name.encode()
+    ln = 33 + len(n) + (0 if len(n) % 2 else 1)
+    r = bytearray(ln)
+    r[0] = ln
+    r[2:10] = _both32(extent)
+    r[10:18] = _both32(size)
+    r[18:25] = bytes([126, 1, 1, 0, 0, 0, 0])
+    r[25] = 2 if is_dir else 0
+    r[28:32] = _both16(1)
+    r[32] = len(n)
+    r[33:33 + len(n)] = n
+    return bytes(r)
+
+
+def _pad_sector(data):
+    return data + b"\\x00" * ((ISO_SECTOR - len(data) % ISO_SECTOR)
+                             % ISO_SECTOR)
+
+
+def build_iso_bytes(files, boot_path, volume_id="FRANKENSTEIN"):
+    """Deterministic ISO9660 + El Torito (no emulation) writer."""
+    import struct
+    files = dict(files)
+    for p in files:
+        if p.endswith("BOOT.CAT"):
+            files[p] = bytes(ISO_SECTOR)
+    dirs = set()
+    for p in files:
+        parts = p.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:i]))
+    dirs = sorted(dirs, key=lambda d: (d.count("/"), d))
+    all_dirs = [""] + dirs
+
+    def pt_size():
+        s = 0
+        for d in all_dirs:
+            name = b"\\x00" if d == "" else d.split("/")[-1].encode()
+            s += 8 + len(name) + (len(name) % 2)
+        return s
+
+    pt_sectors = (pt_size() + ISO_SECTOR - 1) // ISO_SECTOR
+    next_lba = 19 + 2 * pt_sectors
+    dir_extent = {}
+    for d in all_dirs:
+        dir_extent[d] = next_lba
+        next_lba += 1
+    file_extent = {}
+    for p in sorted(files):
+        file_extent[p] = next_lba
+        next_lba += (len(files[p]) + ISO_SECTOR - 1) // ISO_SECTOR
+    total = next_lba
+    # isolinux boot info table at offset 8; checksum is the plain sum of
+    # all 32-bit words from byte 64 (verified by QEMU boot).
+    boot = bytearray(files[boot_path])
+    struct.pack_into("<I", boot, 8, 16)
+    struct.pack_into("<I", boot, 12, file_extent[boot_path])
+    struct.pack_into("<I", boot, 16, len(boot))
+    struct.pack_into("<I", boot, 20, 0)
+    for i in range(24, 64, 4):
+        struct.pack_into("<I", boot, i, 0)
+    csum = 0
+    for i in range(64, len(boot) - 3, 4):
+        csum = (csum + struct.unpack_from("<I", boot, i)[0]) & 0xFFFFFFFF
+    struct.pack_into("<I", boot, 20, csum)
+    files[boot_path] = bytes(boot)
+    catalog_path = [p for p in files if p.endswith("BOOT.CAT")][0]
+    cat = bytearray(ISO_SECTOR)
+    cat[0] = 1
+    cat[30] = 0x55
+    cat[31] = 0xAA
+    s = sum(struct.unpack_from("<16H", cat, 0)) & 0xFFFF
+    struct.pack_into("<H", cat, 28, (-s) & 0xFFFF)
+    cat[32] = 0x88
+    struct.pack_into("<H", cat, 38, 4)
+    struct.pack_into("<I", cat, 40, file_extent[boot_path])
+    files[catalog_path] = bytes(cat)
+
+    def children(d):
+        sub = [x for x in dirs if "/".join(x.split("/")[:-1]) == d]
+        fil = [p for p in sorted(files)
+               if "/".join(p.split("/")[:-1]) == d]
+        return sub, fil
+
+    dir_bytes = {}
+    for d in all_dirs:
+        parent = "/".join(d.split("/")[:-1]) if d else ""
+        recs = [_dir_record(dir_extent[d], ISO_SECTOR, b"\\x00", True),
+                _dir_record(dir_extent[parent], ISO_SECTOR, b"\\x01", True)]
+        sub, fil = children(d)
+        for x in sub:
+            recs.append(_dir_record(dir_extent[x], ISO_SECTOR,
+                                    x.split("/")[-1], True))
+        for p in fil:
+            recs.append(_dir_record(file_extent[p], len(files[p]),
+                                    p.split("/")[-1] + ";1", False))
+        out = bytearray()
+        for rec in recs:
+            if len(out) % ISO_SECTOR + len(rec) > ISO_SECTOR:
+                out += b"\\x00" * (ISO_SECTOR - len(out) % ISO_SECTOR)
+            out += rec
+        out += b"\\x00" * (ISO_SECTOR - len(out) % ISO_SECTOR)
+        if len(out) != ISO_SECTOR:
+            raise ValueError("directory does not fit one sector: " + d)
+        dir_bytes[d] = bytes(out)
+    index = {d: i + 1 for i, d in enumerate(all_dirs)}
+
+    def path_table(big_endian):
+        out = bytearray()
+        for d in all_dirs:
+            name = b"\\x00" if d == "" else d.split("/")[-1].encode()
+            parent = "/".join(d.split("/")[:-1]) if d else ""
+            out.append(len(name))
+            out.append(0)
+            out += struct.pack(">I" if big_endian else "<I",
+                               dir_extent[d])
+            out += struct.pack(">H" if big_endian else "<H",
+                               index[parent])
+            out += name
+            if len(name) % 2:
+                out.append(0)
+        return _pad_sector(bytes(out))
+
+    pvd = bytearray(ISO_SECTOR)
+    pvd[0] = 1
+    pvd[1:6] = b"CD001"
+    pvd[6] = 1
+    pvd[40:72] = volume_id.encode().ljust(32, b" ")[:32]
+    struct.pack_into("<I", pvd, 80, total)
+    struct.pack_into(">I", pvd, 84, total)
+    pvd[120:124] = _both16(1)
+    pvd[124:128] = _both16(1)
+    pvd[128:132] = _both16(ISO_SECTOR)
+    pvd[132:140] = _both32(pt_size())
+    struct.pack_into("<I", pvd, 140, 19)
+    struct.pack_into(">I", pvd, 148, 19 + pt_sectors)
+    root_rec = _dir_record(dir_extent[""], ISO_SECTOR, b"\\x00", True)
+    pvd[156:156 + len(root_rec)] = root_rec
+    for off in (813, 830, 847, 864):
+        pvd[off:off + 17] = b"2026010100000000\\x00"
+    pvd[881] = 1
+    br = bytearray(ISO_SECTOR)
+    br[0] = 0
+    br[1:6] = b"CD001"
+    br[6] = 1
+    br[7:39] = b"EL TORITO SPECIFICATION".ljust(32, b"\\x00")
+    struct.pack_into("<I", br, 0x47, file_extent[catalog_path])
+    term = bytearray(ISO_SECTOR)
+    term[0] = 255
+    term[1:6] = b"CD001"
+    term[6] = 1
+    iso = bytearray()
+    iso += b"\\x00" * (16 * ISO_SECTOR)
+    iso += pvd
+    iso += br
+    iso += term
+    iso += path_table(False)
+    iso += path_table(True)
+    for d in all_dirs:
+        iso += dir_bytes[d]
+    for p in sorted(files):
+        iso += _pad_sector(files[p])
+    if len(iso) != total * ISO_SECTOR:
+        raise ValueError("ISO layout mismatch")
+    return bytes(iso)
+
+
+def build_iso_image(root, out, image_bytes):
+    """Second variant for tools that only accept an ISO image."""
+    manual = {name: root / name
+              for name in ("vmlinuz", "isolinux.bin", "ldlinux.c32")}
+    if all(p.is_file() for p in manual.values()):
+        print("iso: using manual vmlinuz / isolinux.bin / ldlinux.c32 "
+              "next to build.py")
+        kernel = manual["vmlinuz"].read_bytes()
+        isolinux = manual["isolinux.bin"].read_bytes()
+        ldlinux = manual["ldlinux.c32"].read_bytes()
+    else:
+        try:
+            got = _fetch_pinned(root, out / "cache")
+        except Exception as e:
+            print("ISO FAILED: %s" % e, file=sys.stderr)
+            print("The initramfs above is already built. For the ISO, "
+                  "either connect to the network once (first --iso run "
+                  "downloads the kernel, about 9 MB, into out/cache), "
+                  "or put these three files next to build.py yourself:",
+                  file=sys.stderr)
+            print("  vmlinuz       (Ubuntu noble kernel, e.g. "
+                  "vmlinuz-6.8.0-163-generic renamed)", file=sys.stderr)
+            print("  isolinux.bin  (from the isolinux package)",
+                  file=sys.stderr)
+            print("  ldlinux.c32   (from syslinux-common, bios modules)",
+                  file=sys.stderr)
+            print("Then run: python build.py --iso", file=sys.stderr)
+            return 9
+        kernel = got["kernel"]
+        isolinux = got["usr/lib/ISOLINUX/isolinux.bin"]
+        ldlinux = got["usr/lib/syslinux/modules/bios/ldlinux.c32"]
+    cfg = (b"DEFAULT frankenstein\\n"
+           b"LABEL frankenstein\\n"
+           b"  KERNEL /boot/vmlinuz\\n"
+           b"  APPEND initrd=/boot/initrd.img console=ttyS0 panic=-1\\n")
+    iso = build_iso_bytes({
+        "ISOLINUX/ISOLINUX.BIN": isolinux,
+        "ISOLINUX/LDLINUX.C32": ldlinux,
+        "ISOLINUX/ISOLINUX.CFG": cfg,
+        "ISOLINUX/BOOT.CAT": b"",
+        "BOOT/VMLINUZ": kernel,
+        "BOOT/INITRD.IMG": image_bytes,
+    }, "ISOLINUX/ISOLINUX.BIN")
+    iso_path = out / "frankenstein.iso"
+    iso_path.write_bytes(iso)
+    print("")
+    print("ISO OK")
+    print("  iso:    out/frankenstein.iso")
+    print("  size:   %d bytes (%.2f MB)"
+          % (len(iso), len(iso) / (1024 * 1024)))
+    print("  sha256: " + hashlib.sha256(iso).hexdigest())
+    print("  boot:   isolinux -> /boot/vmlinuz + initrd=/boot/initrd.img"
+          " console=ttyS0")
     return 0
 
 
@@ -963,13 +1297,20 @@ What to do
    BUILD OK with the image path, size and SHA-256.
 4. The result is out/initramfs.cpio.gz, with out/manifest.json and
    out/build-report.txt next to it. That is your visible build file.
+5. Only ISO accepted by your test program? Second variant:
+      python build.py --iso
+   It additionally writes out/frankenstein.iso, a bootable ISO image
+   (isolinux + kernel + this initramfs). The first --iso run downloads
+   the kernel and bootloader, about 9 MB, into out/cache with SHA256
+   checks; later runs reuse the cache offline.
 
 Honest status
 -------------
 Packages from the plan are listed inside the image, not installed yet.
 Kernel modules are planned, not shipped and not loaded. No kernel is
-included: to boot you need QEMU with a kernel (vmlinuz) next to this
-folder, or real hardware with a bootloader that loads this initramfs.
+included in the initramfs: to boot it you need QEMU with a kernel
+(vmlinuz) next to this folder, real hardware with a bootloader, or
+the --iso variant, which downloads a kernel and packs a bootable ISO.
 Nothing is written to any disk or USB stick by verify or build.
 No server stored your session: the specification travelled inside
 this file, assembled in your browser at download time.
@@ -1031,7 +1372,7 @@ function bundleCard(m){
   <ol>
    <li>Unzip the bundle anywhere on your computer.</li>
    <li>Verify it: run <b>python3 verify_bundle.py .</b> inside the folder. It checks the spec hash and the 7-day expiry, no server involved.</li>
-   <li>Build it: run <b>python build.py</b> in the same folder. It validates the spec and packs <b>out/initramfs.cpio.gz</b>, printing BUILD OK with size and SHA-256. The helper binaries are inside the bundle under helper/.</li>
+   <li>Build it: run <b>python build.py</b> in the same folder. It validates the spec and packs <b>out/initramfs.cpio.gz</b>, printing BUILD OK with size and SHA-256. The helper binaries are inside the bundle under helper/. Only ISO accepted by your test program? Run <b>python build.py --iso</b> instead: it also writes <b>out/frankenstein.iso</b>, a bootable ISO. The first ISO run downloads the kernel, about 9 MB, then reuses the cache offline.</li>
   </ol>
   <div class="actions"><button class="btn primary" data-rebundle data-msg="${m.specMsg}">Download the bundle again</button></div>
  </div>`;
