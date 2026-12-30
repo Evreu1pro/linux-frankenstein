@@ -1243,6 +1243,328 @@ def build_iso_image(root, out, image_bytes, arch32=False):
 if __name__ == "__main__":
     raise SystemExit(main())
 `;
+/* One-file launcher: exact build.py code above (guard stripped) +
+   assessment/menu/subcommands below, so logic never diverges. */
+const LAUNCHER_PY=`
+
+# ---- one-file launcher: system assessment + menu + subcommands ----
+# Everything above is the exact build.py code (verify, validate, pack,
+# ISO writers), reused as-is; this section only assesses the system and
+# drives those same functions. verify_bundle.py / build.py in the
+# bundle keep working for compatibility.
+import os
+import platform
+import socket
+import struct
+
+
+def _root_from_args(args):
+    rest = [a for a in args if a != "--ignore-expiry"]
+    return Path(rest[0]) if rest else Path(__file__).resolve().parent
+
+
+def _read_bundle_spec(root):
+    bundle = spec = None
+    spec_bytes = None
+    try:
+        bundle = json.loads((root / "bundle.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    try:
+        spec_bytes = (root / "spec.json").read_bytes()
+        spec = json.loads(spec_bytes.decode("utf-8"))
+    except (OSError, ValueError):
+        pass
+    return bundle, spec, spec_bytes
+
+
+def _cache_state(root, packages):
+    cache = root / "out" / "cache"
+    have = []
+    for filename, _url, sha, _want in packages:
+        cached = cache / filename
+        ok = (cached.is_file()
+              and hashlib.sha256(cached.read_bytes()).hexdigest() == sha)
+        have.append(ok)
+    return have
+
+
+def _network_ok():
+    if os.environ.get("FRANKENSTEIN_OFFLINE") == "1":
+        return False
+    try:
+        with socket.create_connection(("snapshot.debian.org", 443),
+                                      timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def assess(root):
+    """One-page system assessment. Returns (bundle, spec)."""
+    bundle, spec, spec_bytes = _read_bundle_spec(root)
+    machine = platform.machine() or "unknown"
+    bits = struct.calcsize("P") * 8
+    print("Linux Frankenstein - system assessment")
+    print("======================================")
+    print("host:      %s %s (%s, %d-bit Python %s)"
+          % (platform.system() or "unknown", platform.release(),
+             machine, bits, platform.python_version()))
+    print("bundle:    %s" % root)
+    warnings = []
+    if spec:
+        device = spec.get("device") or {}
+        base = spec.get("base") or {}
+        goal = spec.get("goal") or {}
+        print("device:    %s (%s, %s MB RAM, %s MB storage)"
+              % (device.get("name"), device.get("arch"),
+                 device.get("ram_mb"), device.get("storage_mb")))
+        print("base:      %s (%s)" % (base.get("name"), base.get("license")))
+        print("goal:      %s" % goal.get("summary"))
+        errors = validate_spec(spec)
+        print("spec:      %s" % ("valid (basic rules)" if not errors
+                                else "INVALID: " + "; ".join(errors)))
+        if errors:
+            warnings.append("The plan spec fails basic validation; "
+                            "builds will refuse until it is fixed.")
+        arch = device.get("arch")
+        if arch == "x86_64":
+            warnings.append(
+                "Plan is x86_64. If your test VM is 32-bit (it says "
+                "\\"requires an x86-64 CPU, but only detected an i686 "
+                "CPU\\"), build the 32-bit ISO instead: option 3 / "
+                "python frankenstein.py iso32.")
+        elif arch in ("aarch64", "armv7"):
+            warnings.append(
+                "Plan arch is %s, but the ISO variants here are x86 "
+                "only; the initramfs build works, the ISOs will not "
+                "boot the planned architecture." % arch)
+        if spec.get("packages"):
+            warnings.append(
+                "Packages are listed in the image, not installed yet; "
+                "kernel modules are planned, not shipped or loaded.")
+    else:
+        print("device:    spec.json missing or unreadable")
+        warnings.append("No readable spec.json next to frankenstein.py; "
+                        "download the bundle again from the web page.")
+    if bundle and spec_bytes is not None:
+        digest = hashlib.sha256(spec_bytes).hexdigest()
+        expected = bundle.get("spec_sha256")
+        hash_state = ("not recorded (unverified)" if not expected
+                      else "OK" if digest == expected else "MISMATCH")
+        expires_raw = bundle.get("expires_utc") or bundle.get("expires_at")
+        expired = False
+        try:
+            expires = datetime.fromisoformat(
+                str(expires_raw).replace("Z", "+00:00"))
+            expired = datetime.now(timezone.utc) > expires
+        except ValueError:
+            pass
+        print("expires:   %s%s" % (expires_raw,
+                                   "  EXPIRED" if expired else ""))
+        print("spec hash: %s (%s)" % (digest[:16] + "...", hash_state))
+        if hash_state == "MISMATCH":
+            warnings.append("spec.json was changed after download "
+                            "(hash mismatch); builds will refuse.")
+        if expired:
+            warnings.append("Bundle expired; request a new one on the "
+                            "web page (or --ignore-expiry for a check).")
+    else:
+        print("expires:   bundle.json missing or unreadable")
+    helper = root / "helper"
+    def helper_state(names):
+        return ", ".join(
+            "%s %s" % (n, "ok" if (helper / n).is_file() else "MISSING")
+            for n in names)
+    print("helper 64: %s" % helper_state(["init", "frankenstein-agent"]))
+    print("helper 32: %s" % helper_state(
+        ["init32", "frankenstein-agent32"]))
+    if not (helper / "init").is_file():
+        warnings.append("64-bit helper missing; download the bundle again.")
+    if not (helper / "init32").is_file():
+        warnings.append("32-bit helper missing; iso32 is not available "
+                        "in this bundle, download it again.")
+    cache64 = _cache_state(root, ISO_PACKAGES)
+    cache32 = _cache_state(root, ISO_PACKAGES32)
+    net = _network_ok()
+    print("kernel 64: %s" % ("cached" if all(cache64)
+                             else "will download ~9 MB on first ISO build"))
+    print("kernel 32: %s" % ("cached" if all(cache32)
+                             else "will download ~7 MB on first ISO build"))
+    print("network:   %s" % ("reachable (snapshot.debian.org)"
+                             if net else "not reachable / offline mode"))
+    if not net and not (all(cache64) and all(cache32)):
+        warnings.append(
+            "No network and the kernel cache is incomplete; ISO builds "
+            "will fail until you connect once or put vmlinuz / "
+            "isolinux.bin / ldlinux.c32 next to frankenstein.py.")
+    warnings.append(
+        "No kernel is inside the bundle; the ISO variants download a "
+        "pinned kernel with SHA256 checks on first use, then cache it.")
+    qemu = [name for name in ("qemu-system-x86_64", "qemu-system-i386")
+            if shutil.which(name)]
+    print("qemu:      %s" % (", ".join(qemu) if qemu else "not found"))
+    print("")
+    print("Deviations and warnings:")
+    for w in warnings:
+        print("  - " + w)
+    return bundle, spec
+
+
+def _run_build(root, flags):
+    old_argv = sys.argv
+    try:
+        sys.argv = ["frankenstein.py"] + flags + [str(root)]
+        if "--ignore-expiry" in old_argv:
+            sys.argv.append("--ignore-expiry")
+        return main()
+    finally:
+        sys.argv = old_argv
+
+
+def do_check(root):
+    code, _bundle, spec_bytes = check_bundle(root)
+    if code != 0:
+        return code
+    try:
+        spec = json.loads(spec_bytes.decode("utf-8"))
+    except ValueError as e:
+        print("invalid spec: %s" % e, file=sys.stderr)
+        return 2
+    errors = validate_spec(spec)
+    if errors:
+        print("spec verdict: INVALID", file=sys.stderr)
+        for e in errors:
+            print("  - " + e, file=sys.stderr)
+        return 2
+    print("spec verdict: valid (basic rules; full gate is the Rust "
+          "validator)")
+    print("CHECK OK")
+    return 0
+
+
+def _results_table(root):
+    print("")
+    print("Results")
+    print("-------")
+    print("%-28s %12s  %s" % ("file", "bytes", "sha256"))
+    for name in ("initramfs.cpio.gz", "frankenstein.iso",
+                 "frankenstein-32.iso"):
+        path = root / "out" / name
+        if path.is_file():
+            data = path.read_bytes()
+            print("%-28s %12d  %s" % ("out/" + name, len(data),
+                                      hashlib.sha256(data).hexdigest()))
+        else:
+            print("%-28s %12s  %s" % ("out/" + name, "-", "not built"))
+
+
+def do_all(root):
+    code = do_check(root)
+    if code != 0:
+        return code
+    # iso32 first: each build rewrites out/initramfs.cpio.gz, so finish
+    # with the plain 64-bit build to leave the standard image in place.
+    for label, flags in (("ISO 32-bit", ["--iso32"]),
+                         ("ISO 64-bit", ["--iso"]),
+                         ("initramfs", [])):
+        print("")
+        print("=== %s ===" % label)
+        code = _run_build(root, flags)
+        if code != 0:
+            print("ALL FAILED at %s (exit %d)" % (label, code),
+                  file=sys.stderr)
+            _results_table(root)
+            return code
+    _results_table(root)
+    print("")
+    print("ALL OK")
+    return 0
+
+
+MENU = [
+    ("1", "Build initramfs only (out/initramfs.cpio.gz)"),
+    ("2", "Build ISO 64-bit (out/frankenstein.iso)"),
+    ("3", "Build ISO 32-bit for i686 VMs (out/frankenstein-32.iso)"),
+    ("4", "Everything: check + initramfs + both ISOs"),
+    ("5", "Check only (bundle hash, expiry, spec rules)"),
+    ("0", "Exit"),
+]
+
+
+def _menu_action(root, choice):
+    if choice == "1":
+        return _run_build(root, [])
+    if choice == "2":
+        return _run_build(root, ["--iso"])
+    if choice == "3":
+        return _run_build(root, ["--iso32"])
+    if choice == "4":
+        return do_all(root)
+    if choice == "5":
+        return do_check(root)
+    return None
+
+
+def _commands_hint():
+    print("")
+    print("Non-interactive use:")
+    print("  python frankenstein.py check   verify bundle + spec")
+    print("  python frankenstein.py build   initramfs only")
+    print("  python frankenstein.py iso     ISO 64-bit")
+    print("  python frankenstein.py iso32   ISO 32-bit (i686 VM)")
+    print("  python frankenstein.py all     check + initramfs + both ISOs")
+
+
+def launcher_main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    args = sys.argv[1:]
+    commands = ("check", "build", "iso", "iso32", "all")
+    if args and args[0] in commands:
+        root = _root_from_args(args[1:])
+        if args[0] == "check":
+            return do_check(root)
+        if args[0] == "all":
+            return do_all(root)
+        flags = {"build": [], "iso": ["--iso"],
+                 "iso32": ["--iso32"]}[args[0]]
+        return _run_build(root, flags)
+    if args and args[0] not in ("--ignore-expiry",) and \\
+            not Path(args[0]).is_dir():
+        print("unknown command: %s" % args[0], file=sys.stderr)
+        _commands_hint()
+        return 2
+    root = _root_from_args(args)
+    assess(root)
+    last_code = 0
+    while True:
+        print("")
+        print("What do you want to build?")
+        for key, label in MENU:
+            print("  %s  %s" % (key, label))
+        try:
+            choice = input("Choice [0-5]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            _commands_hint()
+            return last_code
+        if choice == "0":
+            return last_code
+        code = _menu_action(root, choice)
+        if code is None:
+            print("Please enter a number from 0 to 5.")
+            continue
+        last_code = code
+        _results_table(root)
+
+
+if __name__ == "__main__":
+    raise SystemExit(launcher_main())
+`;
+const FRANKENSTEIN_PY=BUILD_PY.replace(
+ /\nif __name__ == "__main__":\n    raise SystemExit\(main\(\)\)\n?$/,"\n")
+ +LAUNCHER_PY;
 const CRC_TABLE=(()=>{const t=new Uint32Array(256);
  for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
 function crc32(bytes){let c=0xFFFFFFFF;
@@ -1300,8 +1622,10 @@ What is inside
 --------------
 spec.json         The build specification you approved, with your edits.
 bundle.json       Bundle id, dates and the spec hash.
-verify_bundle.py  Checks the spec hash and expiry locally. No server.
-build.py          Local builder: validates the spec and packs the image.
+frankenstein.py   THE one file to run: system assessment, menu and
+                  builds (initramfs, ISO 64-bit, ISO 32-bit, all).
+verify_bundle.py  Compatibility: checks spec hash and expiry. No server.
+build.py          Compatibility: the builder frankenstein.py reuses.
 helper/init       Static PID 1 binary that boots inside the image.
 helper/frankenstein-agent
                   Static overlay agent, verifies services/modules at boot.
@@ -1320,26 +1644,28 @@ from the web page with a working connection.
 `}
 What to do
 ----------
-1. Unzip this bundle anywhere on your computer.
-2. Verify it:  python verify_bundle.py
-   It must print OK and the same spec hash as above and on the web page.
-   Exit 7 means expired, exit 8 means spec.json was changed after download.
-3. Build it:   python build.py
-   It validates the spec, packs a deterministic initramfs and prints
-   BUILD OK with the image path, size and SHA-256.
-4. The result is out/initramfs.cpio.gz, with out/manifest.json and
-   out/build-report.txt next to it. That is your visible build file.
-5. Only ISO accepted by your test program? Second variant:
-      python build.py --iso
-   It additionally writes out/frankenstein.iso, a bootable ISO image
-   (isolinux + kernel + this initramfs). The first --iso run downloads
-   the kernel and bootloader, about 9 MB, into out/cache with SHA256
-   checks; later runs reuse the cache offline.
-6. VM says "This kernel requires an x86-64 CPU, but only detected an
-   i686 CPU"? Your VM is 32-bit. Use the 32-bit variant instead:
-      python build.py --iso32
-   It packs the 32-bit init/agent and writes out/frankenstein-32.iso
-   with a 32-bit kernel (first run downloads about 7 MB, then cache).
+1. Unzip this bundle anywhere on your computer and run the one file:
+      python frankenstein.py
+   It first prints a system assessment: your host, the plan, bundle
+   expiry and hash, what is available, and deviations in plain words
+   (for example a 32-bit VM against an x86_64 plan). Then a menu:
+   1 initramfs, 2 ISO 64-bit, 3 ISO 32-bit, 4 everything, 5 check
+   only, 0 exit. Pick a number, the result lands in out/.
+2. Prefer commands? Same file, no menu:
+      python frankenstein.py check   verify bundle + spec
+      python frankenstein.py build   out/initramfs.cpio.gz
+      python frankenstein.py iso     out/frankenstein.iso (bootable ISO
+                                     for tools that only accept ISO;
+                                     first run downloads the kernel,
+                                     about 9 MB, then cache offline)
+      python frankenstein.py iso32   out/frankenstein-32.iso for a
+                                     32-bit i686 VM ("requires an
+                                     x86-64 CPU" error), about 7 MB
+      python frankenstein.py all     check + initramfs + both ISOs,
+                                     with a results table
+3. verify_bundle.py and build.py are still in the bundle for
+   compatibility; frankenstein.py reuses their exact code, so the
+   checks and builds cannot drift apart.
 
 Honest status
 -------------
@@ -1388,6 +1714,7 @@ async function buildBundle(spec){
   {name:"spec.json",data:specBytes},
   {name:"bundle.json",data:enc.encode(JSON.stringify(bundle,null,2)+"\n")},
   {name:"INSTRUCTIONS.txt",data:enc.encode(bundleInstructions(spec,bundle,helperOk,helper32Ok))},
+  {name:"frankenstein.py",data:enc.encode(FRANKENSTEIN_PY)},
   {name:"verify_bundle.py",data:enc.encode(VERIFY_PY)},
   {name:"build.py",data:enc.encode(BUILD_PY)}
  ];
@@ -1413,8 +1740,7 @@ function bundleCard(m){
   <div class="meta">${kb} · spec hash ${esc(hash)} · valid until ${esc(exp)}${b.helperOk===false?" · helper binaries missing, download again":""}</div>
   <ol>
    <li>Unzip the bundle anywhere on your computer.</li>
-   <li>Verify it: run <b>python3 verify_bundle.py .</b> inside the folder. It checks the spec hash and the 7-day expiry, no server involved.</li>
-   <li>Build it: run <b>python build.py</b> in the same folder. It validates the spec and packs <b>out/initramfs.cpio.gz</b>, printing BUILD OK with size and SHA-256. The helper binaries are inside the bundle under helper/. Only ISO accepted by your test program? Run <b>python build.py --iso</b> instead: it also writes <b>out/frankenstein.iso</b>, a bootable ISO. The first ISO run downloads the kernel, about 9 MB, then reuses the cache offline. VM complains it needs an x86-64 CPU but only detected i686? Run <b>python build.py --iso32</b> for the 32-bit <b>out/frankenstein-32.iso</b>.</li>
+   <li>Run the one file: <b>python frankenstein.py</b> inside the folder. It prints a system assessment (host, plan, bundle hash and expiry, deviations like a 32-bit VM against an x86_64 plan), then a menu: initramfs, ISO 64-bit, ISO 32-bit, everything, or check only. Results land in <b>out/</b> with sizes and SHA-256. No menu wanted? <b>python frankenstein.py all</b> builds check + initramfs + both ISOs in one go. The first ISO build downloads the pinned kernel (about 9 MB, 32-bit about 7 MB) with SHA256 checks, then reuses the cache offline.</li>
   </ol>
   <div class="actions"><button class="btn primary" data-rebundle data-msg="${m.specMsg}">Download the bundle again</button></div>
  </div>`;
