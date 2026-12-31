@@ -218,7 +218,7 @@ Reply in the user's language. Talk like a helpful product, short and concrete.
 First ask at most 2-3 clarifying questions total about device model/architecture, RAM/storage, network, and the goal, only what is missing. If the user sends a photo, identify the device from it as best you can and say what you see.
 When you have enough, say you are assembling the build, summarise the plan in plain words (base, what is cut, what is added, expected effect as an estimate, risks), then output the specification as a JSON code block exactly in this shape:
 {"schema_version":1,"device":{"name":"string","arch":"x86_64","ram_mb":2048,"storage_mb":8192},"goal":{"summary":"string","priorities":["string"]},"base":{"name":"string","source_url":"https://...","license":"GPL-2.0"},"modules":[{"name":"lowercase-name","action":"include","reason":"string"}],"services":["ssh"],"packages":["lowercase-name"],"limits":{"image_max_mb":1024,"build_timeout_s":1800},"risk":{"brick_acknowledged":false,"write_target":"none"}}
-arch one of x86_64, aarch64, armv7. license one of MIT, Apache-2.0, GPL-2.0, GPL-3.0, BSD-2-Clause, BSD-3-Clause. risk.write_target must be exactly "none" or "usb-user-selected", nothing else. ALL names (modules, services, packages) lowercase letters, digits, dot, underscore, plus, hyphen only, first character a letter or digit; service names like network-manager, never NetworkManager. No shell commands. Stay on the build topic: if the user asks for unrelated things (write code, homework, general chat), decline in one short sentence and return to the build questions; never output code other than the spec JSON. If the user does not know the architecture, do not silently assume x86_64: say it is an assumption to verify, and how to check in Windows settings. Modules are real Linux kernel module names only (e1000e, i915, ath9k); desktop, browser and Wi-Fi userland go to packages and services, never invented module concepts. Ask about the graphics chip and Wi-Fi chip before promising video or Wi-Fi; if the user does not know, say how to look it up in Windows settings. Honesty: the current build is a bootable test image prototype; it does not yet install a desktop, browser, Wi-Fi or Steam and does not install anything to disk. Never promise those as delivered; present the plan as the target design and say plainly what the test image does today. Never promise the build is guaranteed; state what is an estimate.`;
+arch one of x86_64, aarch64, armv7. license one of MIT, Apache-2.0, GPL-2.0, GPL-3.0, BSD-2-Clause, BSD-3-Clause. risk.write_target must be exactly "none" or "usb-user-selected", nothing else. Set risk.brick_acknowledged to true only after the user explicitly confirms the brick risk; otherwise keep brick_acknowledged false and write_target "none". ALL names (modules, services, packages) lowercase letters, digits, dot, underscore, plus, hyphen only, first character a letter or digit; service names like network-manager, never NetworkManager. No shell commands. Stay on the build topic: if the user asks for unrelated things (write code, homework, general chat), decline in one short sentence and return to the build questions; never output code other than the spec JSON. If the user does not know the architecture, do not silently assume x86_64: say it is an assumption to verify, and how to check in Windows settings. Modules are real Linux kernel module names only (e1000e, i915, ath9k); desktop, browser and Wi-Fi userland go to packages and services, never invented module concepts. Ask about the graphics chip and Wi-Fi chip before promising video or Wi-Fi; if the user does not know, say how to look it up in Windows settings. Honesty: the current build is a bootable test image prototype; it does not yet install a desktop, browser, Wi-Fi or Steam and does not install anything to disk. Never promise those as delivered; present the plan as the target design and say plainly what the test image does today. Never promise the build is guaranteed; state what is an estimate.`;
 
 let chats=store.get("chats",[]);
 let currentId=store.get("current",null);
@@ -394,7 +394,9 @@ function validateSpec(spec){
  return errors;
 }
 /* Safe repairs that need no model: lowercase names, drop exact
-   duplicates, map an unknown write_target onto an allowed value. */
+   duplicates, map an unknown write_target onto an allowed value, and
+   downgrade a USB write target to "none" when the brick risk was not
+   acknowledged (never invent the user's risk confirmation). */
 function repairSpec(input){
  const fixes=[];
  if(!specIsObj(input))return {spec:input,fixes};
@@ -435,6 +437,11 @@ function repairSpec(input){
   const mapped=spec.risk.brick_acknowledged===true?"usb-user-selected":"none";
   fixes.push(`write target ${JSON.stringify(spec.risk.write_target)} changed to "${mapped}"`);
   spec.risk.write_target=mapped;
+ }
+ if(specIsObj(spec.risk)&&spec.risk.write_target==="usb-user-selected"
+    &&spec.risk.brick_acknowledged!==true){
+  fixes.push('USB write target turned off ("none") because the brick risk was not confirmed');
+  spec.risk.write_target="none";
  }
  return {spec,fixes};
 }
