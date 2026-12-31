@@ -90,6 +90,9 @@ details.think-box .think-body{margin-top:10px;color:#5b6068;font-size:14px;line-
 .btn{padding:12px 20px;border-radius:12px;font-weight:700;font-size:14.5px}
 .btn.primary{background:var(--ink);color:#fff}
 .btn.ghost{border:1px solid var(--line);background:#fff}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.plan .errors{margin-top:14px;font-size:13.5px;color:#9a3412;line-height:1.55}
+.plan .errors ul{margin:6px 0 0 18px}
 .plan .note{margin-top:14px;font-size:13px;color:var(--muted);line-height:1.55}
 
 .bundle-card{margin-top:4px;border:1px solid var(--line);border-radius:20px;padding:24px;background:#fff;box-shadow:0 10px 30px rgba(20,24,30,.05);animation:rise .5s cubic-bezier(.2,.9,.25,1) both;text-align:left}
@@ -215,7 +218,7 @@ Reply in the user's language. Talk like a helpful product, short and concrete.
 First ask at most 2-3 clarifying questions total about device model/architecture, RAM/storage, network, and the goal, only what is missing. If the user sends a photo, identify the device from it as best you can and say what you see.
 When you have enough, say you are assembling the build, summarise the plan in plain words (base, what is cut, what is added, expected effect as an estimate, risks), then output the specification as a JSON code block exactly in this shape:
 {"schema_version":1,"device":{"name":"string","arch":"x86_64","ram_mb":2048,"storage_mb":8192},"goal":{"summary":"string","priorities":["string"]},"base":{"name":"string","source_url":"https://...","license":"GPL-2.0"},"modules":[{"name":"lowercase-name","action":"include","reason":"string"}],"services":["ssh"],"packages":["lowercase-name"],"limits":{"image_max_mb":1024,"build_timeout_s":1800},"risk":{"brick_acknowledged":false,"write_target":"none"}}
-arch one of x86_64, aarch64, armv7. license one of MIT, Apache-2.0, GPL-2.0, GPL-3.0, BSD-2-Clause, BSD-3-Clause. Names lowercase letters, digits, dot, underscore, plus, hyphen only. No shell commands. Never promise the build is guaranteed; state what is an estimate.`;
+arch one of x86_64, aarch64, armv7. license one of MIT, Apache-2.0, GPL-2.0, GPL-3.0, BSD-2-Clause, BSD-3-Clause. risk.write_target must be exactly "none" or "usb-user-selected", nothing else. ALL names (modules, services, packages) lowercase letters, digits, dot, underscore, plus, hyphen only, first character a letter or digit; service names like network-manager, never NetworkManager. No shell commands. Ask about the graphics chip and Wi-Fi chip before promising video or Wi-Fi; if the user does not know, say how to look it up in Windows settings. Honesty: the current build is a bootable test image prototype; it does not yet install a desktop, browser, Wi-Fi or Steam and does not install anything to disk. Never promise those as delivered; present the plan as the target design and say plainly what the test image does today. Never promise the build is guaranteed; state what is an estimate.`;
 
 let chats=store.get("chats",[]);
 let currentId=store.get("current",null);
@@ -243,6 +246,210 @@ function extractSpec(text){
   }catch(e){}
  }
  return null;
+}
+/* ---- spec validation + safe auto-repair, before Approve ----
+   Mirrors validator/src/main.rs (stricter than BUILD_PY validate_spec):
+   same allowlists, bounds and name rule, so a bundle that passes here
+   also passes frankenstein.py check. Pure functions, no DOM. */
+/* spec-validation:start */
+const SPEC_ARCH=["x86_64","aarch64","armv7"];
+const SPEC_LICENSES=["GPL-2.0","GPL-3.0","LGPL-2.1","MIT","Apache-2.0","BSD-2-Clause","BSD-3-Clause","MPL-2.0"];
+const SPEC_TOP_FIELDS=["schema_version","device","goal","base","modules","services","packages","limits","risk"];
+const SPEC_NAME_RE=/^[a-z0-9][a-z0-9._+-]*$/;
+function specIsObj(v){return v!==null&&typeof v==="object"&&!Array.isArray(v)}
+function specHasControl(s){return /[\u0000-\u001f\u007f-\u009f]/.test(s)}
+function validateSpec(spec){
+ const errors=[];
+ if(!specIsObj(spec))return ["The specification is not a JSON object."];
+ for(const k of Object.keys(spec))
+  if(!SPEC_TOP_FIELDS.includes(k))errors.push(`Unknown top-level field "${k}" is not allowed.`);
+ const req=(obj,key,path)=>{if(!(key in obj)){errors.push(`${path} is missing.`);return undefined}return obj[key]};
+ const asObj=(v,path)=>{if(v===undefined)return null;
+  if(!specIsObj(v)){errors.push(`${path} must be an object.`);return null}return v};
+ const asStr=(v,path)=>{if(v===undefined)return null;
+  if(typeof v!=="string"){errors.push(`${path} must be text.`);return null}return v};
+ const asArr=(v,path)=>{if(v===undefined)return null;
+  if(!Array.isArray(v)){errors.push(`${path} must be a list.`);return null}return v};
+ const shortText=(v,path)=>{const s=asStr(v,path);if(s===null)return;
+  if(!s.trim())errors.push(`${path} must not be empty.`);
+  if([...s].length>200)errors.push(`${path} must be at most 200 characters.`);
+  if(specHasControl(s))errors.push(`${path} must not contain control characters.`);};
+ const intRange=(obj,key,path,min,max)=>{
+  const v=req(obj,key,path);if(v===undefined)return null;
+  if(!Number.isInteger(v)){errors.push(`${path} must be a whole number.`);return null}
+  if(v<min||v>max){errors.push(`${path} must be between ${min} and ${max}, got ${v}.`);return null}
+  return v};
+ const nameCheck=(s,path,label)=>{
+  if(!SPEC_NAME_RE.test(s))
+   errors.push(`${label} name "${s}" is invalid: lowercase letters, digits, dot, underscore, plus and hyphen only, starting with a letter or digit (${path}).`);};
+
+ const sv=req(spec,"schema_version","schema_version");
+ if(sv!==undefined&&(!Number.isInteger(sv)||sv!==1))
+  errors.push(`schema_version must be 1, got ${JSON.stringify(sv)}.`);
+
+ let storageMb=null;
+ const device=asObj(req(spec,"device","device"),"device");
+ if(device){
+  shortText(req(device,"name","device.name"),"device.name");
+  const arch=asStr(req(device,"arch","device.arch"),"device.arch");
+  if(arch!==null&&!SPEC_ARCH.includes(arch))
+   errors.push(`Device architecture "${arch}" is not supported; use one of ${SPEC_ARCH.join(", ")} (device.arch).`);
+  intRange(device,"ram_mb","device.ram_mb",128,65536);
+  storageMb=intRange(device,"storage_mb","device.storage_mb",256,1048576);
+ }
+ const goal=asObj(req(spec,"goal","goal"),"goal");
+ if(goal){
+  shortText(req(goal,"summary","goal.summary"),"goal.summary");
+  const prio=asArr(req(goal,"priorities","goal.priorities"),"goal.priorities");
+  if(prio){
+   if(!prio.length)errors.push("goal.priorities must be a non-empty list.");
+   prio.forEach((item,i)=>{
+    const s=asStr(item,`goal.priorities[${i}]`);if(s===null)return;
+    if(!s.trim())errors.push(`goal.priorities[${i}] must not be empty.`);
+    if(specHasControl(s))errors.push(`goal.priorities[${i}] must not contain control characters.`);
+   });
+  }
+ }
+ const base=asObj(req(spec,"base","base"),"base");
+ if(base){
+  shortText(req(base,"name","base.name"),"base.name");
+  const url=asStr(req(base,"source_url","base.source_url"),"base.source_url");
+  if(url!==null){
+   if(!url.startsWith("https://")||url.length<="https://".length)
+    errors.push("The base source link must start with https:// followed by a host (base.source_url).");
+   if(/[\s\u0000-\u001f\u007f-\u009f;&|$`]/.test(url))
+    errors.push("The base source link must not contain spaces or shell characters (; & | $ `) (base.source_url).");
+  }
+  const lic=asStr(req(base,"license","base.license"),"base.license");
+  if(lic!==null&&!SPEC_LICENSES.includes(lic))
+   errors.push(`Base licence "${lic}" is not in the allowed list: ${SPEC_LICENSES.join(", ")} (base.license).`);
+ }
+ const modules=asArr(req(spec,"modules","modules"),"modules");
+ if(modules){
+  const seenPairs=new Set(),actionsByName=new Map();
+  modules.forEach((item,i)=>{
+   const path=`modules[${i}]`;
+   const mod=asObj(item,path);if(!mod)return;
+   const name=asStr(req(mod,"name",path+".name"),path+".name");
+   if(name!==null)nameCheck(name,path+".name","Module");
+   const action=asStr(req(mod,"action",path+".action"),path+".action");
+   let actionOk=null;
+   if(action!==null){
+    if(action==="include"||action==="exclude")actionOk=action;
+    else errors.push(`Module "${name}" action must be "include" or "exclude", got "${action}" (${path}.action).`);
+   }
+   const reason=asStr(req(mod,"reason",path+".reason"),path+".reason");
+   if(reason!==null&&specHasControl(reason))
+    errors.push(`${path}.reason must not contain control characters.`);
+   if(name!==null&&actionOk){
+    const pair=name+"\u0000"+actionOk;
+    if(seenPairs.has(pair))errors.push(`Module "${name}" is listed twice with action "${actionOk}".`);
+    seenPairs.add(pair);
+    if(!actionsByName.has(name))actionsByName.set(name,new Set());
+    actionsByName.get(name).add(actionOk);
+   }
+  });
+  for(const name of [...actionsByName.keys()].sort())
+   if(actionsByName.get(name).size>1)
+    errors.push(`Module "${name}" is both included and cut; keep only one of the two.`);
+ }
+ for(const [key,label] of [["services","Service"],["packages","Package"]]){
+  const items=asArr(req(spec,key,key),key);
+  if(!items)continue;
+  const seen=new Set();
+  items.forEach((item,i)=>{
+   const s=asStr(item,`${key}[${i}]`);if(s===null)return;
+   nameCheck(s,`${key}[${i}]`,label);
+   if(seen.has(s))errors.push(`${label} "${s}" is listed twice.`);
+   seen.add(s);
+  });
+ }
+ const limits=asObj(req(spec,"limits","limits"),"limits");
+ if(limits){
+  const imageMax=req(limits,"image_max_mb","limits.image_max_mb");
+  if(imageMax!==undefined){
+   if(!Number.isInteger(imageMax))errors.push("limits.image_max_mb must be a whole number.");
+   else if(imageMax<=0)errors.push(`limits.image_max_mb must be more than 0, got ${imageMax}.`);
+   else if(storageMb!==null&&imageMax>storageMb)
+    errors.push(`The image limit ${imageMax} MB is larger than the device storage ${storageMb} MB (limits.image_max_mb).`);
+  }
+  intRange(limits,"build_timeout_s","limits.build_timeout_s",10,7200);
+ }
+ const risk=asObj(req(spec,"risk","risk"),"risk");
+ if(risk){
+  const brick=req(risk,"brick_acknowledged","risk.brick_acknowledged");
+  let brickOk=null;
+  if(brick!==undefined){
+   if(typeof brick!=="boolean")errors.push("risk.brick_acknowledged must be true or false.");
+   else brickOk=brick;
+  }
+  const target=asStr(req(risk,"write_target","risk.write_target"),"risk.write_target");
+  if(target!==null){
+   if(target!=="none"&&target!=="usb-user-selected")
+    errors.push(`Write target "${target}" is not allowed; it must be "none" or "usb-user-selected" (risk.write_target).`);
+   else if(target!=="none"&&brickOk!==true)
+    errors.push("Writing to a USB stick needs the brick risk acknowledged first (risk.brick_acknowledged must be true).");
+  }
+ }
+ return errors;
+}
+/* Safe repairs that need no model: lowercase names, drop exact
+   duplicates, map an unknown write_target onto an allowed value. */
+function repairSpec(input){
+ const fixes=[];
+ if(!specIsObj(input))return {spec:input,fixes};
+ const spec=JSON.parse(JSON.stringify(input));
+ const lower=(s,label)=>{
+  if(typeof s!=="string")return s;
+  const low=s.toLowerCase();
+  if(low!==s)fixes.push(`${label} name "${s}" lowercased to "${low}"`);
+  return low};
+ if(Array.isArray(spec.modules)){
+  for(const m of spec.modules)if(specIsObj(m))m.name=lower(m.name,"module");
+  const seen=new Set(),kept=[];
+  for(const m of spec.modules){
+   if(specIsObj(m)&&typeof m.name==="string"&&typeof m.action==="string"){
+    const pair=m.name+"\u0000"+m.action;
+    if(seen.has(pair)){fixes.push(`duplicate module "${m.name}" (${m.action}) removed`);continue}
+    seen.add(pair);
+   }
+   kept.push(m);
+  }
+  spec.modules=kept;
+ }
+ for(const [key,label] of [["services","service"],["packages","package"]]){
+  if(!Array.isArray(spec[key]))continue;
+  const seen=new Set(),kept=[];
+  for(const item of spec[key]){
+   const name=lower(item,label);
+   if(typeof name==="string"){
+    if(seen.has(name)){fixes.push(`duplicate ${label} "${name}" removed`);continue}
+    seen.add(name);
+   }
+   kept.push(name);
+  }
+  spec[key]=kept;
+ }
+ if(specIsObj(spec.risk)&&spec.risk.write_target!=="none"
+    &&spec.risk.write_target!=="usb-user-selected"){
+  const mapped=spec.risk.brick_acknowledged===true?"usb-user-selected":"none";
+  fixes.push(`write target ${JSON.stringify(spec.risk.write_target)} changed to "${mapped}"`);
+  spec.risk.write_target=mapped;
+ }
+ return {spec,fixes};
+}
+function checkSpec(spec){
+ const {spec:repaired,fixes}=repairSpec(spec);
+ return {spec:repaired,fixes,errors:validateSpec(repaired)};
+}
+/* spec-validation:end */
+function normalizeMessageSpec(m){
+ if(!m||!m.spec)return null;
+ const chk=checkSpec(m.spec);
+ m.spec=chk.spec;
+ if(chk.fixes.length)m.specFixes=[...(m.specFixes||[]),...chk.fixes];
+ m.specErrors=chk.errors;
+ return chk;
 }
 function cleanText(text){
  let t=text.replace(/```[\s\S]*?```/g,"");                 // drop code blocks entirely
@@ -283,13 +490,18 @@ function itemInfo(spec,removed,kind,name){
  return {kind:"Package",desc:"Software package installed from the base distribution.",
   state:on?"Included in the build":"Removed by you",toggle:on?"Remove it":"Restore it"};
 }
-function planCard(spec,msgIdx,removed,fresh){
+function planCard(spec,msgIdx,removed,fresh,fixes){
  removed=removed||{services:[],packages:[]};
+ const errors=validateSpec(spec);
+ const hasKey=!!store.get("key","");
+ const base=spec.base||{},device=spec.device||{},limits=spec.limits||{};
  let d=0;
- const chips=(spec.modules||[]).map(m=>chipBtn("module",m.name,m.action==="include"?"add":"del",(m.action==="include"?"+ ":"− ")+m.name,msgIdx,d++)).join("");
- const svc=[...(spec.services||[]).map(s=>chipBtn("service",s,"add","+ "+s,msgIdx,d++)),
+ const chips=(Array.isArray(spec.modules)?spec.modules:[])
+  .filter(m=>m&&typeof m.name==="string")
+  .map(m=>chipBtn("module",m.name,m.action==="include"?"add":"del",(m.action==="include"?"+ ":"− ")+m.name,msgIdx,d++)).join("");
+ const svc=[...(Array.isArray(spec.services)?spec.services:[]).filter(s=>typeof s==="string").map(s=>chipBtn("service",s,"add","+ "+s,msgIdx,d++)),
             ...(removed.services||[]).map(s=>chipBtn("service",s,"off","− "+s,msgIdx,d++))].join("");
- const pkg=[...(spec.packages||[]).map(s=>chipBtn("package",s,"","package "+s,msgIdx,d++)),
+ const pkg=[...(Array.isArray(spec.packages)?spec.packages:[]).filter(s=>typeof s==="string").map(s=>chipBtn("package",s,"","package "+s,msgIdx,d++)),
             ...(removed.packages||[]).map(s=>chipBtn("package",s,"off","package "+s,msgIdx,d++))].join("");
  let panel="";
  if(openPanel&&openPanel.msg===msgIdx){
@@ -301,12 +513,16 @@ function planCard(spec,msgIdx,removed,fresh){
    <button class="btn ghost" data-close-panel>Close</button></div></div>`;
  }
  return `<div class="plan${fresh?" fresh":""}" data-plan="${msgIdx}"><h3>Build plan</h3>
-  <div class="base">${esc(spec.base.name)}<small>${esc(spec.device.name)} · ${esc(spec.device.arch)} · ${spec.device.ram_mb} MB RAM · image up to ${spec.limits.image_max_mb} MB · licence ${esc(spec.base.license)}</small></div>
+  <div class="base">${esc(String(base.name||"Unknown base"))}<small>${esc(String(device.name||"Unknown device"))} · ${esc(String(device.arch||"?"))} · ${esc(String(device.ram_mb??"?"))} MB RAM · image up to ${esc(String(limits.image_max_mb??"?"))} MB · licence ${esc(String(base.license||"?"))}</small></div>
   <p class="hint">Tap any element to see what it does and keep or remove it.</p>
+  <p class="note"><strong>Honest status:</strong> approving downloads a test bundle. The image it builds today is a bootable prototype: no desktop, browser, Wi-Fi or Steam inside yet, and nothing installs to your disk. Do not erase your disk for this test. Booting the ISO shows a short test and powers off, that is expected.</p>
+  ${fixes&&fixes.length?`<p class="note">Auto-fixed before download: ${esc(fixes.join("; "))}.</p>`:""}
+  ${errors.length?`<div class="errors"><strong>This plan cannot be approved yet:</strong><ul>${errors.map(e=>`<li>${esc(e)}</li>`).join("")}</ul>${hasKey?"":`<p>Connect your OpenRouter key in settings to let the model fix it.</p>`}</div>`:""}
   <div class="chips">${chips}${svc}${pkg}</div>
   ${panel}
   <div class="actions">
-   <button class="btn primary" data-approve data-msg="${msgIdx}">Approve plan</button>
+   <button class="btn primary" data-approve data-msg="${msgIdx}"${errors.length?' disabled title="Fix the plan errors first"':""}>Approve plan</button>
+   ${errors.length?`<button class="btn ghost" data-fix-spec data-msg="${msgIdx}"${hasKey?"":' disabled title="Connect your OpenRouter key in settings first"'}>Ask model to fix</button>`:""}
    <button class="btn ghost" data-download data-msg="${msgIdx}">Download plan (JSON)</button>
   </div>
   <p class="note">The machine-readable specification goes to the local builder, you only see the human version. Estimates stay estimates until the build report measures them.</p></div>`;
@@ -337,7 +553,8 @@ function renderThread(){
   if(m.role==="system")return `<div class="msg sys">${m.html}</div>`;
   if(m.role==="bundle")return `<div class="msg ai">${bundleCard(m)}</div>`;
   const spec=m.spec||extractSpec(m.text);
-  return `<div class="msg ai">${thinkBox(m)}${cleanText(m.text)}${spec?planCard(spec,i,m.removed,false):""}</div>`;
+  if(spec){if(!m.spec)m.spec=spec;normalizeMessageSpec(m)}
+  return `<div class="msg ai">${thinkBox(m)}${cleanText(m.text)}${spec?planCard(m.spec,i,m.removed,false,m.specFixes):""}</div>`;
  }).join("");
  $("scroll").scrollTop=$("scroll").scrollHeight;
 }
@@ -404,6 +621,11 @@ async function send(){
   notice('One step first: connect your OpenRouter key so I can answer. <button data-open-settings>Open settings</button>');
   return;
  }
+ await runModel(c,key);
+}
+/* Stream one model reply for chat c; the last user message is the ask.
+   Used by send() and by "Ask model to fix" on an invalid plan. */
+async function runModel(c,key){
  busy=true;updateSend();
  const steps=["Identifying your device","Checking open-source bases","Cutting what you do not need","Assembling the plan"];
  const think=document.createElement("div");
@@ -415,8 +637,8 @@ async function send(){
  for(const m of c.messages){
   if(m.role==="user"){
    if(m.image&&m===c.messages[c.messages.length-1])
-    history.push({role:"user",content:[{type:"text",text:m.text},{type:"image_url",image_url:{url:m.image}}]});
-   else history.push({role:"user",content:m.text});
+    history.push({role:"user",content:[{type:"text",text:m.hiddenText||m.text},{type:"image_url",image_url:{url:m.image}}]});
+   else history.push({role:"user",content:m.hiddenText||m.text});
   }else if(m.role==="assistant")history.push({role:"assistant",content:m.text});
  }
  const seenSteps=[steps[0]];
@@ -476,11 +698,13 @@ async function send(){
              thinkSteps:reasoning?undefined:seenSteps,removed:{services:[],packages:[]}};
   c.messages.push(msg);
   if(spec){
-   c.spec=spec;
-   store.set("device",{name:spec.device.name,meta:`${spec.device.arch} · ${spec.device.ram_mb} MB RAM · base ${spec.base.name}`});
+   normalizeMessageSpec(msg); // repair safe cases, record remaining errors
+   c.spec=msg.spec;
+   if(msg.spec.device&&msg.spec.base)
+    store.set("device",{name:msg.spec.device.name,meta:`${msg.spec.device.arch} · ${msg.spec.device.ram_mb} MB RAM · base ${msg.spec.base.name}`});
   }
   clearInterval(timer);clearInterval(labelTimer);busy=false;save();
-  think.innerHTML=thinkBox(msg)+cleanText(reply)+(spec?planCard(spec,c.messages.length-1,msg.removed,true):"");
+  think.innerHTML=thinkBox(msg)+cleanText(reply)+(spec?planCard(msg.spec,c.messages.length-1,msg.removed,true,msg.specFixes):"");
   renderSidebar();updateSend();gentleScroll();
   return;
  }catch(e){
@@ -490,6 +714,34 @@ async function send(){
  clearInterval(timer);busy=false;save();renderAll();
 }
 
+
+/* Invalid plan: send the model the validation errors and ask for one
+   corrected JSON spec. The reply goes through extractSpec + the same
+   repair/validation as any plan. Without a key this cannot run. */
+async function askModelToFix(msgIdx){
+ if(busy)return;
+ const c=current();const m=c&&c.messages[msgIdx];
+ if(!m||!m.spec)return;
+ normalizeMessageSpec(m);
+ const errors=m.specErrors||[];
+ if(!errors.length){renderThread();return}
+ const key=store.get("key","");
+ if(!key){
+  notice('To let the model fix the plan, connect your OpenRouter key first. <button data-open-settings>Open settings</button>');
+  return;
+ }
+ const prompt=`The build specification you gave failed validation, so it cannot be approved or downloaded as a bundle. Fix every error below and reply with the corrected specification as ONE JSON code block in exactly the same shape, keeping the rest of the plan unchanged. A brief plain-words summary before the JSON is fine.
+Errors:
+${errors.map(e=>"- "+e).join("\n")}
+Rules: arch one of ${SPEC_ARCH.join(", ")}; license one of ${SPEC_LICENSES.join(", ")}; all module, service and package names lowercase matching ^[a-z0-9][a-z0-9._+-]*$, no duplicates, no module both include and exclude; base.source_url https with no spaces or shell characters (; & | $ backtick); device.ram_mb 128..65536, device.storage_mb 256..1048576, limits.image_max_mb positive and not larger than storage, limits.build_timeout_s 10..7200; risk.write_target exactly "none" or "usb-user-selected", brick_acknowledged true when it is not "none"; no unknown top-level fields; goal.priorities a non-empty list.
+Current specification:
+\`\`\`json
+${JSON.stringify(m.spec,null,2)}
+\`\`\``;
+ c.messages.push({role:"user",text:"Please fix the plan errors.",hiddenText:prompt});
+ save();renderAll();
+ await runModel(c,key);
+}
 
 /* ---- personal bundle: assembled in the browser at download time ---- */
 const VERIFY_PY=`#!/usr/bin/env python3
@@ -1217,7 +1469,7 @@ def build_iso_image(root, out, image_bytes, arch32=False):
     cfg = (b"DEFAULT frankenstein\\n"
            b"LABEL frankenstein\\n"
            b"  KERNEL /boot/vmlinuz\\n"
-           b"  APPEND initrd=/boot/initrd.img console=ttyS0 panic=-1\\n")
+           b"  APPEND initrd=/boot/initrd.img console=tty0 console=ttyS0 panic=-1\\n")
     iso = build_iso_bytes({
         "ISOLINUX/ISOLINUX.BIN": isolinux,
         "ISOLINUX/LDLINUX.C32": ldlinux,
@@ -1330,10 +1582,19 @@ def assess(root):
         arch = device.get("arch")
         if arch == "x86_64":
             warnings.append(
+                "This is a build check, not an installer: the image "
+                "has no desktop, browser, Wi-Fi or Steam yet and "
+                "installs nothing to disk. Do not erase your disk.")
+            warnings.append(
                 "Plan is x86_64. If your test VM is 32-bit (it says "
                 "\\"requires an x86-64 CPU, but only detected an i686 "
                 "CPU\\"), build the 32-bit ISO instead: option 3 / "
-                "python frankenstein.py iso32.")
+                "python frankenstein.py iso32. VirtualBox: the 32-bit ISO "
+                "does NOT need PAE/NX, leave that checkbox off; create "
+                "the VM as Other Linux (32-bit). If the settings "
+                "window hides the checkbox, that is fine, you do not "
+                "need it. VBoxManage modifyvm \"VM name\" --pae off "
+                "also works.")
         elif arch in ("aarch64", "armv7"):
             warnings.append(
                 "Plan arch is %s, but the ISO variants here are x86 "
@@ -1484,8 +1745,8 @@ def do_all(root):
 
 MENU = [
     ("1", "Build initramfs only (out/initramfs.cpio.gz)"),
-    ("2", "Build ISO 64-bit (out/frankenstein.iso)"),
-    ("3", "Build ISO 32-bit for i686 VMs (out/frankenstein-32.iso)"),
+    ("2", "ISO for normal 64-bit computers (out/frankenstein.iso)"),
+    ("3", "ISO for old 32-bit computers and VirtualBox, PAE not needed (out/frankenstein-32.iso)"),
     ("4", "Everything: check + initramfs + both ISOs"),
     ("5", "Check only (bundle hash, expiry, spec rules)"),
     ("0", "Exit"),
@@ -1540,7 +1801,7 @@ def launcher_main():
     last_code = 0
     while True:
         print("")
-        print("What do you want to build?")
+        print("What do you want to build? Not sure: choose 4, it builds everything.")
         for key, label in MENU:
             print("  %s  %s" % (key, label))
         try:
@@ -1663,6 +1924,10 @@ What to do
                                      x86-64 CPU" error), about 7 MB
       python frankenstein.py all     check + initramfs + both ISOs,
                                      with a results table
+VirtualBox: the 32-bit ISO does NOT need PAE/NX. Leave that checkbox
+off, create the VM as Other Linux (32-bit). If the settings window
+hides the checkbox, that is fine, you do not need it. NX is a separate
+setting and is also not required.
 3. verify_bundle.py and build.py are still in the bundle for
    compatibility; frankenstein.py reuses their exact code, so the
    checks and builds cannot drift apart.
@@ -1746,8 +2011,11 @@ function bundleCard(m){
  </div>`;
 }
 async function approvePlan(msgIdx){
- const c=current();const m=c&&c.messages[msgIdx];const spec=m&&m.spec;
- if(!spec)return;
+ const c=current();const m=c&&c.messages[msgIdx];
+ if(!m||!m.spec)return;
+ normalizeMessageSpec(m); // never bundle a spec frankenstein.py would reject
+ if(m.specErrors&&m.specErrors.length){save();renderThread();return}
+ const spec=m.spec;
  const {blob,bundle,filename,helperOk}=await buildBundle(spec);
  downloadBlob(blob,filename);
  c.messages.push({role:"bundle",specMsg:msgIdx,
@@ -1777,10 +2045,12 @@ document.addEventListener("click",e=>{
    c.spec=spec;save();renderThread();}
   return}
  const dl=e.target.closest("[data-download]");
- if(dl){const c=current();const m=c&&c.messages[+dl.dataset.msg];const spec=m&&m.spec;
-  if(spec){const a=document.createElement("a");
-   a.href=URL.createObjectURL(new Blob([JSON.stringify(spec,null,2)],{type:"application/json"}));
+ if(dl){const c=current();const m=c&&c.messages[+dl.dataset.msg];
+  if(m&&m.spec){normalizeMessageSpec(m);const a=document.createElement("a");
+   a.href=URL.createObjectURL(new Blob([JSON.stringify(m.spec,null,2)],{type:"application/json"}));
    a.download="frankenstein-plan.json";a.click();URL.revokeObjectURL(a.href)}return}
+ const fx=e.target.closest("[data-fix-spec]");
+ if(fx){askModelToFix(+fx.dataset.msg);return}
  const ap=e.target.closest("[data-approve]");
  if(ap){approvePlan(+ap.dataset.msg);return}
  const rb=e.target.closest("[data-rebundle]");
@@ -1807,7 +2077,7 @@ function openSettings(){
  if(!freeModels.length)loadModels();
 }
 $("open-settings").onclick=openSettings;
-$("close-settings").onclick=()=>$("overlay").classList.remove("open");
+$("close-settings").onclick=()=>{$("overlay").classList.remove("open");renderThread()};
 $("overlay").addEventListener("click",e=>{if(e.target===$("overlay"))$("overlay").classList.remove("open")});
 $("key").addEventListener("input",()=>store.set("key",$("key").value.trim()));
 async function loadModels(){
