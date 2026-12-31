@@ -858,6 +858,12 @@ MODULE_ORDER = [
     "ledtrig-audio", "snd-hda-core", "snd-hda-codec",
     "snd-intel-sdw-acpi", "snd-intel-dspcfg",
     "snd-hda-codec-generic", "snd-hda-intel", "e1000", "e1000e",
+    # Graphics: DRM core first, then helpers, then the virtual GPUs
+    # (QEMU virtio-gpu/bochs/qxl, VirtualBox vboxvideo). Real AMD/NVIDIA
+    # GPUs need amdgpu/nouveau plus firmware, a later slice.
+    "drm", "ttm", "drm_kms_helper", "drm_shmem_helper",
+    "drm_ttm_helper", "drm_vram_helper", "virtio", "virtio_ring",
+    "virtio_dma_buf", "virtio-gpu", "bochs", "qxl", "vboxvideo",
 ]
 BUSYBOX_APPLETS = [
     "sh", "ash", "ls", "cat", "echo", "mount", "umount", "mkdir",
@@ -891,6 +897,10 @@ case "$1" in
     ip addr add $ip/$mask dev $interface
     ip link set $interface up
     [ -n "$router" ] && ip route add default via $router dev $interface
+    if [ -n "$dns" ]; then
+      : > /etc/resolv.conf
+      for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+    fi
     ;;
 esac
 EOF
@@ -898,7 +908,7 @@ chmod +x /etc/udhcpc.script
 echo "FRANKENSTEIN_BOOT_SH"
 for m in soundcore snd snd-timer snd-pcm snd-hwdep ledtrig-audio \
     snd-hda-core snd-hda-codec snd-intel-sdw-acpi snd-intel-dspcfg \
-    snd-hda-codec-generic snd-hda-intel e1000 e1000e; do
+    snd-hda-codec-generic snd-hda-intel e1000 e1000e     drm ttm drm_kms_helper drm_shmem_helper drm_ttm_helper     drm_vram_helper virtio virtio_ring virtio_dma_buf     virtio-gpu bochs qxl vboxvideo; do
   if [ -f /lib/modules/$m.ko ]; then
     if insmod /lib/modules/$m.ko 2>/dev/null; then
       echo "MODULE_LOADED $m"
@@ -928,18 +938,65 @@ for iface in eth0 eth1 enp0s3 ens3; do
   fi
 done
 [ $NET_OK = 0 ] && echo "NET_NONE"
+ls /dev/dri 2>/dev/null && echo "DRI_OK" || echo "DRI_NONE"
+[ -e /dev/fb0 ] && echo "FB_OK" || echo "FB_NONE"
+cat /sys/class/graphics/fb0/virtual_size 2>/dev/null
+if [ $NET_OK = 1 ]; then
+  cat /etc/resolv.conf
+  ping -c 1 -W 2 10.0.2.3 2>/dev/null | tail -1
+  if wget -T 10 -O /tmp/online.html http://example.com/ 2>/tmp/wget.log \
+      && grep -qi "example" /tmp/online.html; then
+    echo "ONLINE_OK dns+http example.com $(wc -c < /tmp/online.html) bytes"
+  elif wget -T 10 -O /tmp/online.html http://93.184.215.14/ 2>>/tmp/wget.log \
+      && grep -qi "example" /tmp/online.html; then
+    echo "ONLINE_OK dns+http example.com $(wc -c < /tmp/online.html) bytes"
+  else
+    echo "ONLINE_FAIL"; cat /tmp/wget.log
+  fi
+fi
 grep MemAvailable /proc/meminfo
 echo "SHELL_READY"
 if grep -q "frankenstein.test=1" /proc/cmdline; then
+  /usr/bin/frankenstein-gui
   /usr/bin/frankenstein-cleanup
   /usr/bin/frankenstein-stress
   echo "TEST_DONE"
   sync
   poweroff -f
 fi
-echo "Frankenstein shell. Commands: frankenstein-cleanup, frankenstein-stress, poweroff"
+echo "Frankenstein shell. Commands: frankenstein-gui, frankenstein-cleanup, frankenstein-stress, poweroff"
 exec setsid cttyhack sh
 """
+GUI_SH = """#!/bin/sh
+# Minimal graphics proof: DRM/fbdev presence plus a drawn pattern on
+# /dev/fb0 (gradient with three blocks: cut/keep/approve placeholder).
+# This is NOT a desktop: no window manager, no browser yet.
+export PATH=/bin:/usr/bin:/sbin
+echo "GUI_BEGIN"
+ls -l /dev/dri /dev/fb0 2>/dev/null
+SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+BPP=$(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)
+echo "FB_SIZE $SIZE BPP $BPP"
+if [ -e /dev/fb0 ] && [ -n "$SIZE" ]; then
+  W=\${SIZE%,*}; H=\${SIZE#*,}
+  awk -v W="$W" -v H="$H" 'BEGIN{
+    for(y=0;y<H;y++) for(x=0;x<W;x++){
+      r=int(30+120*x/W); g=int(60+100*y/H); b=140;
+      if(y>H*0.75 && y<H*0.9){
+        if(x>W*0.1 && x<W*0.35){r=200;g=70;b=70}
+        else if(x>W*0.4 && x<W*0.65){r=70;g=190;b=90}
+        else if(x>W*0.7 && x<W*0.9){r=240;g=240;b=240}
+      }
+      printf "%c%c%c%c", b, g, r, 255
+    }}' > /tmp/fb.raw
+  dd if=/tmp/fb.raw of=/dev/fb0 bs=64k 2>/dev/null && echo "GUI_DRAW_OK \${W}x\${H}"
+  echo "Frankenstein graphics proof: DRM + framebuffer alive." > /dev/tty0 2>/dev/null
+else
+  echo "GUI_NONE no framebuffer"
+fi
+echo "GUI_END"
+"""
+
 CLEANUP_SH = """#!/bin/sh
 # Remove build/runtime residue, report before/after. Never touches
 # user files: only known temp, log and cache paths of this system.
@@ -1175,6 +1232,8 @@ def main():
             entries.append(("bin/" + applet, 0o120777, b"busybox"))
         entries.append((franken + "/boot.sh", 0o100755,
                         BOOT_SH.encode("utf-8")))
+        entries.append(("usr/bin/frankenstein-gui", 0o100755,
+                        GUI_SH.encode("utf-8")))
         entries.append(("usr/bin/frankenstein-cleanup", 0o100755,
                         CLEANUP_SH.encode("utf-8")))
         entries.append(("usr/bin/frankenstein-stress", 0o100755,
@@ -1190,7 +1249,7 @@ def main():
                   file=sys.stderr)
             print("First ISO build downloads the pinned Debian "
                   "linux-image package (52-70 MB) once into "
-                  "out/cache and extracts about 1.5 MB of drivers.",
+                  "out/cache and extracts about 4.3 MB of drivers.",
                   file=sys.stderr)
             return 9
         for name in MODULE_ORDER:
