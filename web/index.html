@@ -832,6 +832,148 @@ LICENSE_ALLOWLIST = ("GPL-2.0", "GPL-3.0", "LGPL-2.1", "MIT",
                      "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "MPL-2.0")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]*$")
 
+# Real drivers for the pinned Debian kernel, fetched once on --iso from
+# the dated snapshot (SHA256 checked, cached in out/cache). Only the
+# listed .ko files go into the image: wired Intel Ethernet and HD
+# Audio, the two device classes every VM and most PCs have. The full
+# package is 52-70 MB, the extracted modules are about 1.5 MB.
+MODULE_DEBS = {
+    False: ("linux-image-6.1.0-50-amd64_6.1.176-1_amd64.deb",
+            "https://snapshot.debian.org/archive/debian/20260801T000000Z/"
+            "pool/main/l/linux-signed-amd64/"
+            "linux-image-6.1.0-50-amd64_6.1.176-1_amd64.deb",
+            "7b5597492a0a65aee61985a492e6bcc3f2cde830072a0e3b3d8c7e1b90279bd3",
+            "6.1.0-50-amd64"),
+    True: ("linux-image-6.1.0-50-686_6.1.176-1_i386.deb",
+           "https://snapshot.debian.org/archive/debian/20260801T000000Z/"
+           "pool/main/l/linux-signed-i386/"
+           "linux-image-6.1.0-50-686_6.1.176-1_i386.deb",
+           "526c469c5148a2b61c4241c3f6575427096575e0ffef9541b6729351c600b3e4",
+           "6.1.0-50-686"),
+}
+# Load order matters (insmod has no dependency solver): sound core
+# first, then the HDA chain, then Ethernet.
+MODULE_ORDER = [
+    "soundcore", "snd", "snd-timer", "snd-pcm", "snd-hwdep",
+    "ledtrig-audio", "snd-hda-core", "snd-hda-codec",
+    "snd-intel-sdw-acpi", "snd-intel-dspcfg",
+    "snd-hda-codec-generic", "snd-hda-intel", "e1000", "e1000e",
+]
+BUSYBOX_APPLETS = [
+    "sh", "ash", "ls", "cat", "echo", "mount", "umount", "mkdir",
+    "rm", "cp", "mv", "ln", "chmod", "insmod", "rmmod", "lsmod",
+    "modinfo", "ip", "ifconfig", "route", "udhcpc", "ping", "dmesg",
+    "free", "df", "du", "ps", "kill", "sleep", "sync", "poweroff",
+    "reboot", "halt", "uname", "hostname", "date", "grep", "sed",
+    "awk", "head", "tail", "wc", "find", "tar", "gzip", "gunzip",
+    "dd", "time", "top", "vi", "clear", "env", "id", "whoami",
+    "mdev", "blkid", "fdisk", "mkfs.ext2", "fsck", "losetup",
+    "switch_root", "cttyhack", "setsid", "test", "true", "false",
+    "printf", "seq", "cut", "sort", "uniq", "tr", "xargs", "which",
+    "readlink", "basename", "dirname", "touch", "stat", "uptime",
+    "nproc", "md5sum", "sha256sum", "wget", "nc", "lspci", "lsusb",
+]
+BOOT_SH = """#!/bin/sh
+# Frankenstein boot: load the real drivers baked into the image,
+# bring up wired network with DHCP, report sound, then give a shell.
+# With frankenstein.test=1 on the kernel command line it powers off
+# after the checks instead (automated smoke/stress harness).
+export PATH=/bin:/usr/bin:/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /tmp /var/log /etc/udhcpc
+cat > /etc/udhcpc.script <<'EOF'
+#!/bin/sh
+case "$1" in
+  bound|renew)
+    ip addr flush dev $interface
+    ip addr add $ip/$mask dev $interface
+    ip link set $interface up
+    [ -n "$router" ] && ip route add default via $router dev $interface
+    ;;
+esac
+EOF
+chmod +x /etc/udhcpc.script
+echo "FRANKENSTEIN_BOOT_SH"
+for m in soundcore snd snd-timer snd-pcm snd-hwdep ledtrig-audio \
+    snd-hda-core snd-hda-codec snd-intel-sdw-acpi snd-intel-dspcfg \
+    snd-hda-codec-generic snd-hda-intel e1000 e1000e; do
+  if [ -f /lib/modules/$m.ko ]; then
+    if insmod /lib/modules/$m.ko 2>/dev/null; then
+      echo "MODULE_LOADED $m"
+    else
+      echo "MODULE_FAILED $m"
+    fi
+  fi
+done
+sleep 1
+if [ -e /proc/asound/cards ] && grep -q . /proc/asound/cards; then
+  echo "SOUND_OK"
+  cat /proc/asound/cards
+else
+  echo "SOUND_NONE"
+fi
+ls /dev/snd 2>/dev/null
+NET_OK=0
+for iface in eth0 eth1 enp0s3 ens3; do
+  if ip link show $iface >/dev/null 2>&1; then
+    ip link set $iface up
+    if udhcpc -i $iface -n -q -t 5 -T 2 -s /etc/udhcpc.script >/tmp/dhcp.log 2>&1; then
+      echo "NET_OK $iface"
+      ip addr show $iface | grep inet
+      NET_OK=1
+      break
+    fi
+  fi
+done
+[ $NET_OK = 0 ] && echo "NET_NONE"
+grep MemAvailable /proc/meminfo
+echo "SHELL_READY"
+if grep -q "frankenstein.test=1" /proc/cmdline; then
+  /usr/bin/frankenstein-cleanup
+  /usr/bin/frankenstein-stress
+  echo "TEST_DONE"
+  sync
+  poweroff -f
+fi
+echo "Frankenstein shell. Commands: frankenstein-cleanup, frankenstein-stress, poweroff"
+exec setsid cttyhack sh
+"""
+CLEANUP_SH = """#!/bin/sh
+# Remove build/runtime residue, report before/after. Never touches
+# user files: only known temp, log and cache paths of this system.
+export PATH=/bin:/usr/bin:/sbin
+echo "CLEANUP_BEFORE"
+df -h / /tmp 2>/dev/null
+grep -E "MemFree|MemAvailable|Cached" /proc/meminfo
+rm -rf /tmp/* /var/log/* /var/cache/* /root/.cache 2>/dev/null
+sync
+echo 3 > /proc/sys/vm/drop_caches 2>/dev/null && echo "RAM_CACHE_DROPPED"
+echo "CLEANUP_AFTER"
+df -h / /tmp 2>/dev/null
+grep -E "MemFree|MemAvailable|Cached" /proc/meminfo
+echo "CLEANUP_OK"
+"""
+STRESS_SH = """#!/bin/sh
+# Small honest stress: CPU, RAM, tmpfs IO, network ping. Same script
+# runs on the Alpine reference for comparison.
+export PATH=/bin:/usr/bin:/sbin
+echo "STRESS_BEGIN"
+grep -E "MemTotal|MemAvailable" /proc/meminfo
+S=$(date +%s)
+i=0; x=0
+while [ $i -lt 200000 ]; do x=$((x + i % 97)); i=$((i + 1)); done
+echo "STRESS_CPU loop200k x=$x seconds=$(( $(date +%s) - S ))"
+S=$(date +%s)
+dd if=/dev/zero of=/tmp/stress.bin bs=1024k count=64 2>/dev/null
+sync
+echo "STRESS_IO write64MB seconds=$(( $(date +%s) - S ))"
+rm -f /tmp/stress.bin
+ping -c 3 -W 2 10.0.2.2 2>/dev/null | tail -2
+echo "STRESS_END"
+"""
+
 
 def check_bundle(root):
     """Same contract as verify_bundle.py. Returns (code, bundle, spec_bytes)."""
@@ -1020,9 +1162,44 @@ def main():
     device, goal, base = spec["device"], spec["goal"], spec["base"]
     franken = "etc/frankenstein"
     entries = [(d, 0o040755, b"") for d in
-               ("dev", "etc", franken, franken + "/modules.d",
-                franken + "/services.d", "proc", "sys", "usr", "usr/bin")]
+               ("bin", "dev", "etc", franken, franken + "/modules.d",
+                franken + "/services.d", "lib", "lib/modules", "proc",
+                "root", "sbin", "sys", "tmp", "usr", "usr/bin", "var",
+                "var/log")]
     entries.append(("init", 0o100755, init_bytes))
+    busybox_path = helper / ("busybox" + suffix)
+    if busybox_path.is_file():
+        entries.append(("bin/busybox", 0o100755,
+                        busybox_path.read_bytes()))
+        for applet in BUSYBOX_APPLETS:
+            entries.append(("bin/" + applet, 0o120777, b"busybox"))
+        entries.append((franken + "/boot.sh", 0o100755,
+                        BOOT_SH.encode("utf-8")))
+        entries.append(("usr/bin/frankenstein-cleanup", 0o100755,
+                        CLEANUP_SH.encode("utf-8")))
+        entries.append(("usr/bin/frankenstein-stress", 0o100755,
+                        STRESS_SH.encode("utf-8")))
+    else:
+        print("warning: helper/busybox%s missing, image has no shell"
+              % suffix, file=sys.stderr)
+    if want_iso:
+        try:
+            modules = fetch_kernel_modules(root, arch32=want_iso32)
+        except Exception as e:
+            print("BUILD FAILED: kernel modules: %s" % e,
+                  file=sys.stderr)
+            print("First ISO build downloads the pinned Debian "
+                  "linux-image package (52-70 MB) once into "
+                  "out/cache and extracts about 1.5 MB of drivers.",
+                  file=sys.stderr)
+            return 9
+        for name in MODULE_ORDER:
+            if name in modules:
+                entries.append(("lib/modules/" + name + ".ko",
+                                0o100644, modules[name]))
+        print("drivers: %d real .ko modules baked in (%s)"
+              % (len(modules), ", ".join(
+                  n for n in MODULE_ORDER if n in modules)))
     if agent_bytes is not None:
         entries.append(("usr/bin/frankenstein-agent", 0o100755, agent_bytes))
     entries.append((franken + "/spec.json", 0o100644, spec_bytes))
@@ -1098,7 +1275,7 @@ def main():
         try:
             proc = subprocess.run(
                 [qemu, "-kernel", str(kernel), "-initrd", str(image_path),
-                 "-append", "console=ttyS0 panic=-1", "-nographic",
+                 "-append", "console=ttyS0 panic=-1 frankenstein.test=1", "-nographic",
                  "-no-reboot", "-m", "512"],
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=60)
@@ -1128,8 +1305,10 @@ def main():
         "Honest status:",
         "- Packages are listed in etc/frankenstein/packages.list,",
         "  NOT installed into the image yet.",
-        "- Kernel modules are planned in modules.d, NOT shipped",
-        "  and NOT loaded. No kernel is included in this bundle.",
+        "- BusyBox shell is in the image; ISO builds also bake in",
+        "  real Ethernet + HD Audio .ko drivers for the pinned",
+        "  Debian kernel and load them at boot. Other hardware",
+        "  (Wi-Fi, GPU) is still plan only, not shipped yet.",
         "- To boot: QEMU with a kernel (vmlinuz) next to this folder,",
         "  or real hardware with a bootloader that loads this initramfs.",
         "- Nothing was written to any disk or USB stick by this build.",
@@ -1155,6 +1334,65 @@ def main():
     print("          --iso32 for a 32-bit VM: out/frankenstein-32.iso)")
     return 0
 
+
+
+def fetch_kernel_modules(root, arch32=False):
+    """Download/cache the pinned linux-image .deb, extract MODULE_ORDER."""
+    import os
+    import urllib.request
+    filename, url, sha, kver = MODULE_DEBS[arch32]
+    cache = root / "out" / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    cached = cache / filename
+    data = None
+    if cached.is_file() and \
+            hashlib.sha256(cached.read_bytes()).hexdigest() == sha:
+        print("drivers: using cached " + filename)
+        data = cached.read_bytes()
+    if data is None:
+        if os.environ.get("FRANKENSTEIN_OFFLINE") == "1":
+            raise RuntimeError("offline and no valid cache for "
+                               + filename)
+        print("drivers: downloading " + url)
+        with urllib.request.urlopen(url, timeout=300) as resp:
+            data = resp.read()
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise RuntimeError("SHA256 mismatch for " + filename)
+        cached.write_bytes(data)
+        print("drivers: downloaded %d bytes, SHA256 ok" % len(data))
+    # One streaming pass over data.tar: the package is 52-70 MB and
+    # re-reading it per module would take minutes on a slow PC.
+    import io
+    import tarfile
+    if not data.startswith(b"!<arch>\\n"):
+        raise RuntimeError("module package is not a .deb")
+    pos, data_tar = 8, None
+    while pos + 60 <= len(data):
+        header = data[pos:pos + 60]
+        name = header[0:16].decode("ascii", "replace").strip()
+        size = int(header[48:58].decode("ascii", "replace").strip()
+                   or "0")
+        if name.startswith("data.tar"):
+            data_tar = data[pos + 60:pos + 60 + size]
+            break
+        pos += 60 + size + (size % 2)
+    if data_tar is None:
+        raise RuntimeError("no data.tar in module package")
+    wanted = {name + ".ko": name for name in MODULE_ORDER}
+    modules = {}
+    with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r|*") as tar:
+        for member in tar:
+            base = member.name.rsplit("/", 1)[-1]
+            if base in wanted and member.isfile() and \
+                    "/lib/modules/" in "/" + member.name:
+                modules[wanted[base]] = tar.extractfile(member).read()
+                if len(modules) == len(wanted):
+                    break
+    missing = [n for n in MODULE_ORDER if n not in modules]
+    if missing:
+        print("warning: modules not found in package: "
+              + ", ".join(missing), file=sys.stderr)
+    return modules
 
 
 # ---- ISO mode: bootable El Torito ISO, pure Python writer ----
@@ -2205,6 +2443,7 @@ MENU = [
     ("4", "Everything: check + initramfs + both ISOs"),
     ("5", "Check only (bundle hash, expiry, spec rules)"),
     ("6", "Scan this hardware first (asks consent, local only, writes hardware.json)"),
+    ("7", "Clean build residue (temp files, logs, kernel cache by choice)"),
     ("0", "Exit"),
 ]
 
@@ -2222,7 +2461,69 @@ def _menu_action(root, choice):
         return do_check(root)
     if choice == "6":
         return scan_hardware(root)
+    if choice == "7":
+        return do_cleanup(root)
     return None
+
+
+def do_cleanup(root, assume_yes=False):
+    """Remove build residue only: out/cache downloads, temp and log
+    files in the bundle folder. Reports sizes before/after and free
+    RAM where the OS exposes it. User files are never touched; the
+    kernel/module cache (the big part) needs confirmation."""
+    import shutil as _sh
+    out = root / "out"
+    cache = out / "cache"
+    def dir_size(path):
+        total = 0
+        if path.is_dir():
+            for f in path.rglob("*"):
+                if f.is_file():
+                    total += f.stat().st_size
+        return total
+    def free_ram_mb():
+        try:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+    before = dir_size(out)
+    cache_size = dir_size(cache)
+    print("cleanup: out/ is %d bytes, download cache %d bytes"
+          % (before, cache_size))
+    ram = free_ram_mb()
+    if ram is not None:
+        print("cleanup: RAM available before: %d MB" % ram)
+    removed = 0
+    for junk in list(root.glob("*.log")) + list(root.glob("*.tmp")):
+        junk.unlink()
+        removed += 1
+    if cache_size:
+        go = assume_yes
+        if not go:
+            try:
+                go = input("Delete the download cache (%d MB)? "
+                           "Next ISO build re-downloads it. [y/N] "
+                           % (cache_size // (1024 * 1024))
+                           ).strip().lower() in ("y", "yes")
+            except (EOFError, KeyboardInterrupt):
+                go = False
+        if go:
+            _sh.rmtree(cache, ignore_errors=True)
+            print("cleanup: cache deleted")
+        else:
+            print("cleanup: cache kept")
+    after = dir_size(out)
+    print("cleanup: removed %d temp/log files; out/ %d -> %d bytes"
+          % (removed, before, after))
+    ram = free_ram_mb()
+    if ram is not None:
+        print("cleanup: RAM available after: %d MB "
+              "(OS cache is freed by the OS itself on demand)" % ram)
+    print("CLEANUP OK")
+    return 0
 
 
 def _commands_hint():
@@ -2234,13 +2535,14 @@ def _commands_hint():
     print("  python frankenstein.py iso     ISO 64-bit")
     print("  python frankenstein.py iso32   ISO 32-bit (i686 VM)")
     print("  python frankenstein.py all     check + initramfs + both ISOs")
+    print("  python frankenstein.py cleanup remove build residue (asks first)")
 
 
 def launcher_main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     args = sys.argv[1:]
-    commands = ("scan", "check", "build", "iso", "iso32", "all")
+    commands = ("scan", "check", "build", "iso", "iso32", "all", "cleanup")
     if args and args[0] in commands:
         root = _root_from_args(
             [a for a in args[1:] if a != "--yes"])
@@ -2248,6 +2550,8 @@ def launcher_main():
             return scan_hardware(root, assume_yes="--yes" in args[1:])
         if args[0] == "check":
             return do_check(root)
+        if args[0] == "cleanup":
+            return do_cleanup(root, assume_yes="--yes" in args[1:])
         if args[0] == "all":
             return do_all(root)
         flags = {"build": [], "iso": ["--iso"],
@@ -2267,7 +2571,7 @@ def launcher_main():
         for key, label in MENU:
             print("  %s  %s" % (key, label))
         try:
-            choice = input("Choice [0-6]: ").strip()
+            choice = input("Choice [0-7]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print("")
             _commands_hint()
@@ -2276,7 +2580,7 @@ def launcher_main():
             return last_code
         code = _menu_action(root, choice)
         if code is None:
-            print("Please enter a number from 0 to 6.")
+            print("Please enter a number from 0 to 7.")
             continue
         last_code = code
         _results_table(root)
@@ -2399,7 +2703,7 @@ setting and is also not required.
 Honest status
 -------------
 Packages from the plan are listed inside the image, not installed yet.
-Kernel modules are planned, not shipped and not loaded. No kernel is
+BusyBox shell is inside; ISO builds bake in real Ethernet and HD Audio drivers and load them at boot. Wi-Fi/GPU drivers are still plan only. No kernel is
 included in the initramfs: to boot it you need QEMU with a kernel
 (vmlinuz) next to this folder, real hardware with a bootloader, or
 the --iso variant, which downloads a kernel and packs a bootable ISO.
@@ -2432,9 +2736,10 @@ async function buildBundle(spec){
   device:spec.device.name,goal:spec.goal.summary,
   ...(hash?{}:{spec_sha256_note:"unavailable: browser crypto.subtle missing (not a secure context)"})
  };
- const [initBin,agentBin,init32Bin,agent32Bin]=await Promise.all(
+ const [initBin,agentBin,init32Bin,agent32Bin,busyboxBin,busybox32Bin]=await Promise.all(
   [fetchHelper("init"),fetchHelper("frankenstein-agent"),
-   fetchHelper("init32"),fetchHelper("frankenstein-agent32")]);
+   fetchHelper("init32"),fetchHelper("frankenstein-agent32"),
+   fetchHelper("busybox"),fetchHelper("busybox32")]);
  const helperOk=!!(initBin&&agentBin);
  const helper32Ok=!!(init32Bin&&agent32Bin);
  bundle.helper_included=helperOk;
@@ -2451,6 +2756,8 @@ async function buildBundle(spec){
  if(agentBin)files.push({name:"helper/frankenstein-agent",data:agentBin});
  if(init32Bin)files.push({name:"helper/init32",data:init32Bin});
  if(agent32Bin)files.push({name:"helper/frankenstein-agent32",data:agent32Bin});
+ if(busyboxBin)files.push({name:"helper/busybox",data:busyboxBin});
+ if(busybox32Bin)files.push({name:"helper/busybox32",data:busybox32Bin});
  const blob=makeZip(files);
  return {blob,bundle,filename:"frankenstein-bundle.zip",helperOk,helper32Ok};
 }

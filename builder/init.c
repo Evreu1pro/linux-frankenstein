@@ -64,6 +64,22 @@ int main(void) {
     fflush(stdout);
     fflush(stderr);
 
+    /* Real rootfs slice: if BusyBox boot script is present, hand over
+     * to it (drivers, DHCP, shell, or test poweroff). It execs a shell
+     * or powers off itself; if it ever exits, fall through to poweroff. */
+    pid = fork();
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "/etc/frankenstein/boot.sh", (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        printf("BOOT_SH_EXIT %d\n",
+               WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        fflush(stdout);
+    }
+
     sync();
     reboot(RB_POWER_OFF);
 
