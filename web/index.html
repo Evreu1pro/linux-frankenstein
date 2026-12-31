@@ -1559,6 +1559,418 @@ def _network_ok():
         return False
 
 
+# ---- hardware scan (consent first, local only, no personal data) ----
+# Collects hardware only: CPU, RAM, disks, GPU, network, Wi-Fi, sound,
+# USB and PCI/USB IDs where available. No hostname, username, serial
+# numbers, MAC addresses or files. Nothing is sent anywhere; the
+# result is hardware.json next to frankenstein.py, for the user to
+# review before sharing it with the chat or a build.
+DRIVER_RULES = [
+    # category, name keywords, vendor id, module, firmware, note
+    ("wifi", ("intel", "wireless", "wi-fi", "wifi", "802.11"), "8086",
+     "iwlwifi", ["iwlwifi-<chip>-<api>.ucode (linux-firmware)"],
+     "Intel Wi-Fi; exact firmware file depends on the chip"),
+    ("wifi", ("realtek", "rtl88", "rtl81", "802.11"), "10ec",
+     "rtlwifi", ["rtlwifi/rtl<chip>fw.bin (linux-firmware)"],
+     "Realtek Wi-Fi; some chips use rtw88/rtw89 instead"),
+    ("wifi", ("atheros", "qualcomm", "ath9k", "802.11"), "168c",
+     "ath9k", [], "Atheros Wi-Fi; PCI ath9k needs no firmware file, "
+     "USB ath9k_htc needs htc_9271.fw"),
+    ("wifi", ("broadcom", "802.11"), "14e4",
+     "brcmfmac", ["brcm/brcmfmac<chip>-pcie.bin (linux-firmware)"],
+     "Broadcom Wi-Fi; firmware required offline"),
+    ("gpu", ("intel", "uhd", "iris", "hd graphics"), "8086",
+     "i915", ["i915/<chip>_guc_70.bin (optional, linux-firmware)"],
+     "Intel GPU; works without firmware, GuC/HuC optional"),
+    ("gpu", ("amd", "radeon", "vega", "navi"), "1002",
+     "amdgpu", ["amdgpu/<chip>_*.bin (linux-firmware, required)"],
+     "AMD GPU; firmware files are required offline"),
+    ("gpu", ("nvidia", "geforce", "quadro"), "10de",
+     "nouveau", [],
+     "NVIDIA GPU via open nouveau; newer cards may need signed "
+     "firmware from linux-firmware for acceleration"),
+    ("sound", ("high definition audio", "hda", "realtek", "intel",
+               "audio"), None,
+     "snd-hda-intel", [], "HD Audio; usually no firmware file"),
+    ("network", ("intel", "ethernet", "i219", "i211", "82579"), "8086",
+     "e1000e", [], "Intel wired Ethernet"),
+    ("network", ("realtek", "rtl8168", "rtl8111", "gbe"), "10ec",
+     "r8169", ["rtl_nic/rtl8168<rev>-2.fw (optional, linux-firmware)"],
+     "Realtek wired Ethernet; firmware optional"),
+    ("network", ("atheros", "killer ethernet"), "1969",
+     "alx", [], "Atheros/Killer wired Ethernet"),
+    ("usb", ("mouse", "keyboard", "hid"), None,
+     "usbhid", [], "USB mouse/keyboard via generic HID"),
+    ("disks", ("nvme", "ssd"), None,
+     "nvme", [], "NVMe storage"),
+    ("disks", ("sata", "ahci", "hdd"), None,
+     "ahci", [], "SATA storage"),
+]
+
+
+def _device_text(dev):
+    parts = [str(dev.get(k) or "") for k in
+             ("name", "vendor", "pci_id", "usb_id", "class")]
+    return " ".join(parts).lower()
+
+
+def map_drivers(hw):
+    """Hardware -> kernel modules + firmware needed offline."""
+    found = []
+    seen = set()
+    for category in ("wifi", "gpu", "sound", "network", "usb", "disks"):
+        for dev in hw.get(category) or []:
+            text = _device_text(dev)
+            vendor = ""
+            for key in ("pci_id", "usb_id"):
+                value = str(dev.get(key) or "").lower()
+                if ":" in value:
+                    vendor = value.split(":")[0]
+            for cat, keywords, rule_vendor, module, firmware, note in \\
+                    DRIVER_RULES:
+                if cat != category:
+                    continue
+                if rule_vendor and vendor and vendor != rule_vendor:
+                    continue
+                # Wi-Fi rules share keywords; require a vendor hint in
+                # the name or a matching vendor id, so an Intel Wi-Fi
+                # card is not also claimed by Realtek/Atheros rules.
+                name_hit = any(k in text for k in keywords)
+                vendor_hit = bool(rule_vendor and vendor == rule_vendor)
+                if category == "wifi" and rule_vendor:
+                    brand = {"8086": "intel", "10ec": "realtek",
+                             "168c": "atheros", "14e4": "broadcom"}
+                    if not (vendor_hit or brand.get(rule_vendor, "")
+                            in text):
+                        continue
+                elif not (name_hit or vendor_hit):
+                    continue
+                key = (category, dev.get("name"), module)
+                if key in seen:
+                    break
+                seen.add(key)
+                found.append({
+                    "device": dev.get("name") or category,
+                    "category": category,
+                    "module": module,
+                    "firmware": firmware,
+                    "note": note,
+                    "source": "stable kernel + linux-firmware "
+                              "(pin a release, check security notes)",
+                })
+                break
+    return found
+
+
+def _pnp_ids(value):
+    text = str(value or "")
+    m = re.search(r"VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})", text)
+    if m:
+        return "pci_id", (m.group(1) + ":" + m.group(2)).lower()
+    m = re.search(r"VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})", text)
+    if m:
+        return "usb_id", (m.group(1) + ":" + m.group(2)).lower()
+    return None, None
+
+
+def _as_list(value):
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _scan_windows():
+    script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$o=[ordered]@{};"
+        "$o.cpu=@(Get-CimInstance Win32_Processor | "
+        "Select-Object Name,NumberOfCores,NumberOfLogicalProcessors);"
+        "$o.ram=(Get-CimInstance Win32_ComputerSystem)."
+        "TotalPhysicalMemory;"
+        "$o.disks=@(Get-CimInstance Win32_DiskDrive | "
+        "Select-Object Model,Size,InterfaceType,PNPDeviceID);"
+        "$o.gpu=@(Get-CimInstance Win32_VideoController | "
+        "Select-Object Name,PNPDeviceID);"
+        "$o.network=@(Get-CimInstance Win32_NetworkAdapter | "
+        "Where-Object {$_.PhysicalAdapter} | "
+        "Select-Object Name,PNPDeviceID,AdapterType);"
+        "$o.sound=@(Get-CimInstance Win32_SoundDevice | "
+        "Select-Object Name,PNPDeviceID);"
+        "$o.usb=@(Get-CimInstance Win32_PnPEntity | "
+        "Where-Object {$_.PNPClass -eq 'USB' -or "
+        "$_.Name -match 'mouse|keyboard'} | "
+        "Select-Object Name,PNPClass,PNPDeviceID);"
+        "$o | ConvertTo-Json -Depth 4 -Compress"
+    )
+    exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=60)
+        raw = json.loads(out.stdout.strip().splitlines()[-1])
+    except (OSError, ValueError, IndexError,
+            subprocess.TimeoutExpired):
+        return None
+
+    def devices(items, name_key="Name"):
+        result = []
+        for item in _as_list(items):
+            if not isinstance(item, dict):
+                continue
+            dev = {"name": item.get(name_key) or "unknown"}
+            kind, value = _pnp_ids(item.get("PNPDeviceID"))
+            if kind:
+                dev[kind] = value
+            result.append(dev)
+        return result
+
+    cpu_items = _as_list(raw.get("cpu"))
+    cpu = cpu_items[0] if cpu_items and isinstance(cpu_items[0], dict) \\
+        else {}
+    disks = []
+    for item in _as_list(raw.get("disks")):
+        if not isinstance(item, dict):
+            continue
+        dev = {"name": item.get("Model") or "disk",
+               "interface": item.get("InterfaceType")}
+        if item.get("Size"):
+            dev["size_mb"] = int(item["Size"]) // (1024 * 1024)
+        kind, value = _pnp_ids(item.get("PNPDeviceID"))
+        if kind:
+            dev[kind] = value
+        disks.append(dev)
+    network, wifi = [], []
+    for dev in devices(raw.get("network")):
+        name = dev["name"].lower()
+        if any(k in name for k in ("wireless", "wi-fi", "wifi",
+                                   "802.11", "wlan")):
+            wifi.append(dev)
+        else:
+            network.append(dev)
+    ram = raw.get("ram")
+    return {
+        "cpu": {"name": cpu.get("Name") or platform.processor()
+                or "unknown",
+                "cores": cpu.get("NumberOfCores"),
+                "threads": cpu.get("NumberOfLogicalProcessors")},
+        "ram_mb": int(ram) // (1024 * 1024) if ram else None,
+        "disks": disks,
+        "gpu": devices(raw.get("gpu")),
+        "network": network,
+        "wifi": wifi,
+        "sound": devices(raw.get("sound")),
+        "usb": devices(raw.get("usb")),
+    }
+
+
+def _scan_linux():
+    cpu_name = "unknown"
+    ram_mb = None
+    try:
+        for line in Path("/proc/cpuinfo").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name"):
+                cpu_name = line.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                ram_mb = int(line.split()[1]) // 1024
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    disks = []
+    block = Path("/sys/block")
+    try:
+        for entry in sorted(block.iterdir()):
+            if entry.name.startswith(("loop", "ram", "zram")):
+                continue
+            dev = {"name": entry.name}
+            try:
+                model = (entry / "device" / "model").read_text(
+                    encoding="utf-8", errors="replace").strip()
+                if model:
+                    dev["name"] = model
+            except OSError:
+                pass
+            try:
+                sectors = int((entry / "size").read_text(
+                    encoding="utf-8").strip())
+                dev["size_mb"] = sectors * 512 // (1024 * 1024)
+            except (OSError, ValueError):
+                pass
+            disks.append(dev)
+    except OSError:
+        pass
+    gpu, network, wifi, sound = [], [], [], []
+    lspci = shutil.which("lspci")
+    if lspci:
+        try:
+            out = subprocess.run([lspci, "-nn"], capture_output=True,
+                                 text=True, timeout=20)
+            for line in out.stdout.splitlines():
+                low = line.lower()
+                m = re.search(r"\[([0-9a-f]{4}):([0-9a-f]{4})\]"
+                              r"(?!.*\[)", low)
+                dev = {"name": line.split(": ", 1)[-1].strip()}
+                if m:
+                    dev["pci_id"] = m.group(1) + ":" + m.group(2)
+                if any(k in low for k in ("vga", "3d controller",
+                                          "display controller")):
+                    gpu.append(dev)
+                elif "network controller" in low or \\
+                        "wireless" in low or "wi-fi" in low:
+                    wifi.append(dev)
+                elif "ethernet controller" in low:
+                    network.append(dev)
+                elif "audio device" in low or "multimedia" in low:
+                    sound.append(dev)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not sound:
+        try:
+            cards = Path("/proc/asound/cards").read_text(
+                encoding="utf-8", errors="replace")
+            for line in cards.splitlines():
+                if " - " in line:
+                    sound.append({"name": line.split(" - ", 1)[1]
+                                  .strip()})
+        except OSError:
+            pass
+    usb = []
+    lsusb = shutil.which("lsusb")
+    if lsusb:
+        try:
+            out = subprocess.run([lsusb], capture_output=True,
+                                 text=True, timeout=20)
+            for line in out.stdout.splitlines():
+                m = re.search(r"ID ([0-9a-f]{4}):([0-9a-f]{4})\\s*(.*)",
+                              line.lower())
+                if m:
+                    usb.append({"name": m.group(3).strip() or "USB",
+                                "usb_id": m.group(1) + ":" + m.group(2)})
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not usb:
+        try:
+            for entry in sorted(Path("/sys/bus/usb/devices").iterdir()):
+                try:
+                    vid = (entry / "idVendor").read_text(
+                        encoding="utf-8").strip()
+                    pid = (entry / "idProduct").read_text(
+                        encoding="utf-8").strip()
+                except OSError:
+                    continue
+                name = "USB device"
+                try:
+                    product = (entry / "product").read_text(
+                        encoding="utf-8", errors="replace").strip()
+                    if product:
+                        name = product
+                except OSError:
+                    pass
+                usb.append({"name": name, "usb_id": vid + ":" + pid})
+        except OSError:
+            pass
+    return {
+        "cpu": {"name": cpu_name, "cores": os.cpu_count(),
+                "threads": os.cpu_count()},
+        "ram_mb": ram_mb,
+        "disks": disks,
+        "gpu": gpu,
+        "network": network,
+        "wifi": wifi,
+        "sound": sound,
+        "usb": usb,
+    }
+
+
+def scan_hardware(root, assume_yes=False):
+    print("Hardware scan - consent first")
+    print("-----------------------------")
+    print("This reads hardware only: CPU, RAM, disks, GPU, network,")
+    print("Wi-Fi, sound, USB devices and PCI/USB IDs where available.")
+    print("No hostname, username, serial numbers, MAC addresses or")
+    print("files. Nothing is sent anywhere: the result stays in")
+    print("hardware.json next to frankenstein.py for you to review.")
+    if not assume_yes:
+        try:
+            answer = input("Scan this computer now? [y/N]: ") \\
+                .strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            print("Scan cancelled, nothing was read or written.")
+            return 0
+        if answer not in ("y", "yes", "j", "ja"):
+            print("Scan cancelled, nothing was read or written.")
+            return 0
+    system = platform.system()
+    hw = None
+    if system == "Windows":
+        hw = _scan_windows()
+        if hw is None:
+            print("PowerShell scan unavailable, using basic fallback.")
+    if hw is None:
+        hw = _scan_linux() if system == "Linux" else {
+            "cpu": {"name": platform.processor() or "unknown",
+                    "cores": os.cpu_count(),
+                    "threads": os.cpu_count()},
+            "ram_mb": None, "disks": [], "gpu": [], "network": [],
+            "wifi": [], "sound": [], "usb": [],
+        }
+    hw = dict(hw)
+    hw["schema_version"] = 1
+    hw["scanned_utc"] = datetime.now(timezone.utc).isoformat()
+    hw["os"] = system or "unknown"
+    hw["arch"] = platform.machine() or "unknown"
+    hw["drivers"] = map_drivers(hw)
+    hw["privacy"] = ("hardware only, collected locally with consent, "
+                     "not sent anywhere")
+    path = root / "hardware.json"
+    path.write_text(json.dumps(hw, indent=2, ensure_ascii=False)
+                    + chr(10), encoding="utf-8")
+    print("")
+    print("Hardware summary (saved to %s):" % path)
+    print("  CPU:    %s (%s cores)" % (hw["cpu"].get("name"),
+                                       hw["cpu"].get("cores")))
+    print("  RAM:    %s MB" % hw.get("ram_mb"))
+    for label, key in (("Disks", "disks"), ("GPU", "gpu"),
+                       ("Network", "network"), ("Wi-Fi", "wifi"),
+                       ("Sound", "sound"), ("USB", "usb")):
+        names = [d.get("name") for d in hw.get(key) or []]
+        print("  %-8s %s" % (label + ":",
+                             ", ".join(names) if names else "none found"))
+    print("")
+    print("Drivers this hardware needs (stable kernel + firmware,")
+    print("to be baked into the image so it works offline):")
+    if hw["drivers"]:
+        for d in hw["drivers"]:
+            fw = ("; firmware: " + ", ".join(d["firmware"])
+                  if d["firmware"] else "; no firmware file")
+            print("  - %s -> %s%s" % (d["device"], d["module"], fw))
+    else:
+        print("  - none matched; share hardware.json with the chat")
+        print("    so the plan can name the right modules.")
+    print("")
+    print("Nothing was sent anywhere. Review hardware.json before")
+    print("sharing it; delete it any time to forget the scan.")
+    return 0
+
+
+def _load_hardware(root):
+    try:
+        hw = json.loads((root / "hardware.json").read_text(
+            encoding="utf-8"))
+        return hw if isinstance(hw, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def assess(root):
     """One-page system assessment. Returns (bundle, spec)."""
     bundle, spec, spec_bytes = _read_bundle_spec(root)
@@ -1672,6 +2084,42 @@ def assess(root):
     qemu = [name for name in ("qemu-system-x86_64", "qemu-system-i386")
             if shutil.which(name)]
     print("qemu:      %s" % (", ".join(qemu) if qemu else "not found"))
+    hw = _load_hardware(root)
+    if hw:
+        drivers = hw.get("drivers") or map_drivers(hw)
+        print("hardware:  scan from %s (%s, %s MB RAM)"
+              % (hw.get("scanned_utc"), (hw.get("cpu") or {}).get("name"),
+                 hw.get("ram_mb")))
+        for label, key in (("gpu", "gpu"), ("wifi", "wifi"),
+                           ("sound", "sound"), ("network", "network")):
+            names = [d.get("name") for d in hw.get(key) or []]
+            if names:
+                print("  %-8s %s" % (label + ":", ", ".join(names)))
+        needed = sorted({d.get("module") for d in drivers
+                         if d.get("module")})
+        print("drivers:   %s" % (", ".join(needed) if needed
+                                 else "none matched"))
+        firmware = sorted({f for d in drivers
+                           for f in (d.get("firmware") or [])})
+        if firmware:
+            print("firmware:  needed offline: %s" % "; ".join(firmware))
+        if spec:
+            planned = {m.get("name") for m in (spec.get("modules") or [])
+                       if isinstance(m, dict)
+                       and m.get("action") == "include"}
+            missing = [m for m in needed if m not in planned]
+            if missing:
+                warnings.append(
+                    "Hardware scan needs modules the plan does not "
+                    "include yet: %s. Share hardware.json with the "
+                    "chat or add them to the plan so drivers and "
+                    "firmware are baked in for offline use."
+                    % ", ".join(missing))
+    else:
+        print("hardware:  no scan yet; menu option 6 / "
+              "python frankenstein.py scan checks this computer "
+              "(with your consent, local only) so the right drivers "
+              "and firmware can be baked in for offline use")
     print("")
     print("Deviations and warnings:")
     for w in warnings:
@@ -1756,6 +2204,7 @@ MENU = [
     ("3", "ISO for old 32-bit computers and VirtualBox, PAE not needed (out/frankenstein-32.iso)"),
     ("4", "Everything: check + initramfs + both ISOs"),
     ("5", "Check only (bundle hash, expiry, spec rules)"),
+    ("6", "Scan this hardware first (asks consent, local only, writes hardware.json)"),
     ("0", "Exit"),
 ]
 
@@ -1771,12 +2220,15 @@ def _menu_action(root, choice):
         return do_all(root)
     if choice == "5":
         return do_check(root)
+    if choice == "6":
+        return scan_hardware(root)
     return None
 
 
 def _commands_hint():
     print("")
     print("Non-interactive use:")
+    print("  python frankenstein.py scan    scan hardware (consent, local only)")
     print("  python frankenstein.py check   verify bundle + spec")
     print("  python frankenstein.py build   initramfs only")
     print("  python frankenstein.py iso     ISO 64-bit")
@@ -1788,9 +2240,12 @@ def launcher_main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     args = sys.argv[1:]
-    commands = ("check", "build", "iso", "iso32", "all")
+    commands = ("scan", "check", "build", "iso", "iso32", "all")
     if args and args[0] in commands:
-        root = _root_from_args(args[1:])
+        root = _root_from_args(
+            [a for a in args[1:] if a != "--yes"])
+        if args[0] == "scan":
+            return scan_hardware(root, assume_yes="--yes" in args[1:])
         if args[0] == "check":
             return do_check(root)
         if args[0] == "all":
@@ -1812,7 +2267,7 @@ def launcher_main():
         for key, label in MENU:
             print("  %s  %s" % (key, label))
         try:
-            choice = input("Choice [0-5]: ").strip()
+            choice = input("Choice [0-6]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print("")
             _commands_hint()
@@ -1821,7 +2276,7 @@ def launcher_main():
             return last_code
         code = _menu_action(root, choice)
         if code is None:
-            print("Please enter a number from 0 to 5.")
+            print("Please enter a number from 0 to 6.")
             continue
         last_code = code
         _results_table(root)
@@ -1920,6 +2375,8 @@ What to do
    1 initramfs, 2 ISO 64-bit, 3 ISO 32-bit, 4 everything, 5 check
    only, 0 exit. Pick a number, the result lands in out/.
 2. Prefer commands? Same file, no menu:
+      python frankenstein.py scan    hardware scan (consent first,
+                                     local only, hardware.json)
       python frankenstein.py check   verify bundle + spec
       python frankenstein.py build   out/initramfs.cpio.gz
       python frankenstein.py iso     out/frankenstein.iso (bootable ISO
@@ -2012,7 +2469,7 @@ function bundleCard(m){
   <div class="meta">${kb} · spec hash ${esc(hash)} · valid until ${esc(exp)}${b.helperOk===false?" · helper binaries missing, download again":""}</div>
   <ol>
    <li>Unzip the bundle anywhere on your computer.</li>
-   <li>Run the one file: <b>python frankenstein.py</b> inside the folder. It prints a system assessment (host, plan, bundle hash and expiry, deviations like a 32-bit VM against an x86_64 plan), then a menu: initramfs, ISO 64-bit, ISO 32-bit, everything, or check only. Results land in <b>out/</b> with sizes and SHA-256. No menu wanted? <b>python frankenstein.py all</b> builds check + initramfs + both ISOs in one go. The first ISO build downloads the pinned kernel (about 9 MB, 32-bit about 7 MB) with SHA256 checks, then reuses the cache offline.</li>
+   <li>Run the one file: <b>python frankenstein.py</b> inside the folder. It prints a system assessment (host, plan, bundle hash and expiry, deviations like a 32-bit VM against an x86_64 plan), then a menu: initramfs, ISO 64-bit, ISO 32-bit, everything, check only, or hardware scan. Recommended first: <b>python frankenstein.py scan</b> - with your consent it reads hardware only (GPU, Wi-Fi, sound, USB, IDs), sends nothing anywhere, writes hardware.json and lists the stable drivers and firmware to bake in so the system works offline. Results land in <b>out/</b> with sizes and SHA-256. No menu wanted? <b>python frankenstein.py all</b> builds check + initramfs + both ISOs in one go. The first ISO build downloads the pinned kernel (about 9 MB, 32-bit about 7 MB) with SHA256 checks, then reuses the cache offline.</li>
   </ol>
   <div class="actions"><button class="btn primary" data-rebundle data-msg="${m.specMsg}">Download the bundle again</button></div>
  </div>`;
