@@ -11,6 +11,22 @@ files() {
 <style>body{margin:0;height:100vh;display:grid;place-content:center;background:#f8f7f4;color:#222;font:20px sans-serif;text-align:center}h1{font-size:44px;margin:0 0 12px}</style>
 <h1>Your device is alive.</h1><p>This system runs from the USB stick. Nothing was written to your disk.</p>
 H
+  # Old or unusual graphics: if the normal mode dies early, use the simple one.
+  cat > "$1/usr/lib/frankenstein/browser.sh" <<'B'
+#!/bin/sh
+simple=$RUNTIME_DIRECTORY/simple-graphics
+ls /dev/dri/renderD* >/dev/null 2>&1 || touch "$simple"
+if [ -e "$simple" ]; then
+  echo "Starting with simple graphics"
+  export WLR_RENDERER=pixman
+fi
+start=$(date +%s)
+/usr/bin/cage -- /usr/bin/firefox-esr --kiosk file:///usr/share/frankenstein/start.html
+code=$?
+[ $(($(date +%s) - start)) -ge 15 ] || touch "$simple"
+exit $code
+B
+  chmod 755 "$1/usr/lib/frankenstein/browser.sh"
   # Hands the screen and input devices to the browser without root rights.
   cat > "$1/etc/systemd/system/frankenstein-seat.service" <<'U'
 [Unit]
@@ -40,11 +56,13 @@ StandardOutput=journal
 StandardError=journal
 UtmpIdentifier=tty1
 UtmpMode=user
-Environment=LIBSEAT_BACKEND=seatd WLR_RENDERER_ALLOW_SOFTWARE=1 MOZ_ENABLE_WAYLAND=1 WLR_LIBINPUT_NO_DEVICES=1
+Environment=LIBSEAT_BACKEND=seatd WLR_RENDERER_ALLOW_SOFTWARE=1 WLR_LIBINPUT_NO_DEVICES=1 MOZ_ENABLE_WAYLAND=1
+RuntimeDirectory=frankenstein-browser
+RuntimeDirectoryPreserve=yes
 ExecStartPre=/bin/sh -c "until [ -S /run/seatd.sock ]; do sleep 0.2; done"
-ExecStart=/usr/bin/cage -- /usr/bin/firefox-esr --kiosk file:///usr/share/frankenstein/start.html
+ExecStart=/usr/lib/frankenstein/browser.sh
 Restart=on-failure
-RestartSec=3
+RestartSec=1
 [Install]
 WantedBy=multi-user.target
 U

@@ -63,10 +63,14 @@ jobs:
         with: { node-version: 22 }
       - uses: actions/download-artifact@v4
         with: { name: layers, path: dist }
-      - run: |
+      - name: Prepare the virtual machine
+        timeout-minutes: 5
+        run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          sudo apt-get update -qq && sudo apt-get install -qq -y qemu-system-x86 ovmf dosfstools >/dev/null
+          APT="sudo timeout 90 apt-get -qq -o Acquire::Retries=3 -o Acquire::http::Timeout=15"
+          for i in 1 2 3; do $APT update && $APT install -y --no-install-recommends qemu-system-x86 ovmf dosfstools >/dev/null && break; done
+          command -v qemu-system-x86_64
       - name: Assemble the stick
         env: { LAYERS: "${{ matrix.layers }}" }
         run: |
