@@ -1,7 +1,7 @@
 # One full-screen browser, no desktop around it.
 COMPONENTS_NOTE="main"
-PACKAGES="cage firefox-esr libgl1-mesa-dri fonts-dejavu-core"
-ENABLE="frankenstein-browser.service"
+PACKAGES="cage seatd firefox-esr libgl1-mesa-dri fonts-dejavu-core"
+ENABLE="frankenstein-seat.service frankenstein-browser.service"
 CHECK='test -x /usr/bin/firefox-esr && systemctl is-active -q frankenstein-browser && pgrep -x firefox-esr >/dev/null'
 files() {
   printf 'auth required pam_unix.so nullok\naccount required pam_unix.so\nsession required pam_unix.so\nsession required pam_systemd.so\n' > "$1/etc/pam.d/cage"
@@ -11,10 +11,21 @@ files() {
 <style>body{margin:0;height:100vh;display:grid;place-content:center;background:#f8f7f4;color:#222;font:20px sans-serif;text-align:center}h1{font-size:44px;margin:0 0 12px}</style>
 <h1>Your device is alive.</h1><p>This system runs from the USB stick. Nothing was written to your disk.</p>
 H
+  # Hands the screen and input devices to the browser without root rights.
+  cat > "$1/etc/systemd/system/frankenstein-seat.service" <<'U'
+[Unit]
+Description=Screen and input access
+[Service]
+ExecStart=/usr/sbin/seatd -g video
+Restart=always
+[Install]
+WantedBy=multi-user.target
+U
   cat > "$1/etc/systemd/system/frankenstein-browser.service" <<'U'
 [Unit]
 Description=Full-screen browser
-After=systemd-user-sessions.service dbus.socket systemd-logind.service getty@tty1.service
+After=systemd-user-sessions.service dbus.socket systemd-logind.service getty@tty1.service frankenstein-seat.service
+Requires=frankenstein-seat.service
 Wants=dbus.socket systemd-logind.service
 Conflicts=getty@tty1.service
 [Service]
@@ -29,7 +40,8 @@ StandardOutput=journal
 StandardError=journal
 UtmpIdentifier=tty1
 UtmpMode=user
-Environment=WLR_RENDERER_ALLOW_SOFTWARE=1 MOZ_ENABLE_WAYLAND=1 WLR_LIBINPUT_NO_DEVICES=1
+Environment=LIBSEAT_BACKEND=seatd WLR_RENDERER_ALLOW_SOFTWARE=1 MOZ_ENABLE_WAYLAND=1 WLR_LIBINPUT_NO_DEVICES=1
+ExecStartPre=/bin/sh -c "until [ -S /run/seatd.sock ]; do sleep 0.2; done"
 ExecStart=/usr/bin/cage -- /usr/bin/firefox-esr --kiosk file:///usr/share/frankenstein/start.html
 Restart=on-failure
 RestartSec=3

@@ -56,6 +56,8 @@ for def in "$HERE"/defs/*.sh; do
   # shellcheck disable=SC2086
   chroot "$M" apt-get install -qq -y --no-install-recommends $PACKAGES >/dev/null
   if declare -F files >/dev/null; then files "$M"; fi
+  # The layer runs its own instance of this service.
+  [ ! -e "$M/lib/systemd/system/seatd.service" ] || chroot "$M" systemctl disable -q seatd || true
   # shellcheck disable=SC2086
   [ -z "$ENABLE" ] || chroot "$M" systemctl enable -q $ENABLE
   for f in passwd group shadow gshadow; do
