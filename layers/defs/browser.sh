@@ -1,6 +1,6 @@
 # One full-screen browser, no desktop around it.
 COMPONENTS_NOTE="main"
-PACKAGES="cage seatd firefox-esr libgl1-mesa-dri fonts-dejavu-core"
+PACKAGES="cage seatd xwayland firefox-esr libgl1-mesa-dri fonts-dejavu-core"
 ENABLE="frankenstein-seat.service frankenstein-browser.service"
 CHECK='test -x /usr/bin/firefox-esr && systemctl is-active -q frankenstein-browser && pgrep -x firefox-esr >/dev/null'
 files() {
