@@ -16,7 +16,8 @@ a = ap.parse_args()
 want = [x for x in a.layers.split(",") if x]
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
 serial, qmp = out / "serial.log", out / "qmp.sock"
-cmd = ["qemu-system-x86_64", "-machine", "q35,smm=on", "-m", "2048", "-smp", "2", "-display", "none", "-vga", "std",
+# virtio, not std: the browser layer needs a GPU driver with PRIME support.
+cmd = ["qemu-system-x86_64", "-machine", "q35,smm=on", "-m", "2048", "-smp", "2", "-display", "none", "-vga", "virtio",
        "-serial", f"file:{serial}", "-qmp", f"unix:{qmp},server,nowait", "-snapshot",
        "-drive", f"if=none,id=stick,format=raw,file={a.image}", "-device", "qemu-xhci",
        "-device", "usb-storage,drive=stick,bootindex=1,removable=on", "-device", "usb-tablet",
