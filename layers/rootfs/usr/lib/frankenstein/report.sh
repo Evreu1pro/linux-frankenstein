@@ -10,7 +10,8 @@ sb=off; v=$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -1)
 lines="" result=ok
 for l in $SELECTED; do
   state=FAIL
-  for _ in $(seq 1 30); do sh -c "$(cat /usr/lib/frankenstein/layers/$l.check)" && { state=OK; break; }; sleep 1; done
+  check=/usr/lib/frankenstein/layers/$l.check
+  for _ in $(seq 1 30); do [ -s "$check" ] && sh "$check" && { state=OK; break; }; sleep 1; done
   [ $state = OK ] || result=fail
   lines="$lines\nFK LAYER $l $state"
 done
@@ -19,12 +20,13 @@ bad=$(dpkg --audit | wc -l)
 failed=$(systemctl --failed --no-legend --plain | awk '{print $1}' | paste -sd, -)
 mem=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
 disks=$(awk '$1 ~ "^/dev/" {print $1":"$4}' /proc/mounts | cut -d, -f1 | sort -u | paste -sd' ' -)
+if [ $result = fail ] && [ -c /dev/ttyS0 ]; then journalctl -b --no-pager -o cat -n 120 > /dev/ttyS0 || true; fi
 if [ -c /dev/ttyS0 ]; then
   { echo; echo "FK BEGIN"; echo "FK FIRMWARE $fw"; echo "FK SECUREBOOT $sb"; echo "FK NET $net"; printf '%b\n' "$lines"
     echo "FK PKG firefox-esr $(pk firefox-esr)"; echo "FK PKG iwd $(pk iwd)"; echo "FK DPKG_PROBLEMS $bad"
     echo "FK FAILED_UNITS ${failed:-none}"; echo "FK MEM_AVAILABLE_MB $mem"; echo "FK MOUNTS $disks"; echo "FK END $result"; } > /dev/ttyS0 2>/dev/null || true
 fi
-mkdir -p /run/issue.d
+mkdir -p /run/frankenstein
 { echo; echo "  Frankenstein is running from the USB stick."; echo "  Nothing was written to your disk."; echo
-  echo "  Parts in this system: $(echo ${SELECTED:-base only})"; echo "  Wired network:        $net"; echo "  Free memory:          $mem MB"; echo; } > /run/issue.d/frankenstein.issue
-agetty --reload || true
+  echo "  Parts in this system: $(echo "${SELECTED:-base only}" | paste -sd" " -)"; echo "  Wired network:        $net"; echo "  Free memory:          $mem MB"; echo; } > /run/frankenstein/summary.tmp
+mv /run/frankenstein/summary.tmp /run/frankenstein/summary

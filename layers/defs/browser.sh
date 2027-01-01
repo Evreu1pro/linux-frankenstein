@@ -4,6 +4,7 @@ PACKAGES="cage firefox-esr libgl1-mesa-dri fonts-dejavu-core"
 ENABLE="frankenstein-browser.service"
 CHECK='test -x /usr/bin/firefox-esr && systemctl is-active -q frankenstein-browser && pgrep -x firefox-esr >/dev/null'
 files() {
+  printf 'auth required pam_unix.so nullok\naccount required pam_unix.so\nsession required pam_unix.so\nsession required pam_systemd.so\n' > "$1/etc/pam.d/cage"
   mkdir -p "$1/etc/systemd/system" "$1/usr/share/frankenstein"
   cat > "$1/usr/share/frankenstein/start.html" <<'H'
 <!doctype html><meta charset="utf-8"><title>Frankenstein</title>
@@ -13,17 +14,21 @@ H
   cat > "$1/etc/systemd/system/frankenstein-browser.service" <<'U'
 [Unit]
 Description=Full-screen browser
-After=systemd-user-sessions.service frankenstein-layers.service
+After=systemd-user-sessions.service dbus.socket systemd-logind.service getty@tty1.service
+Wants=dbus.socket systemd-logind.service
+Conflicts=getty@tty1.service
 [Service]
 User=user
-PAMName=login
-TTYPath=/dev/tty7
-StandardInput=tty
+PAMName=cage
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
 StandardOutput=journal
 StandardError=journal
-UtmpIdentifier=tty7
+UtmpIdentifier=tty1
 UtmpMode=user
-ExecStartPre=+/bin/chvt 7
 Environment=WLR_RENDERER_ALLOW_SOFTWARE=1 MOZ_ENABLE_WAYLAND=1 WLR_LIBINPUT_NO_DEVICES=1
 ExecStart=/usr/bin/cage -- /usr/bin/firefox-esr --kiosk file:///usr/share/frankenstein/start.html
 Restart=on-failure

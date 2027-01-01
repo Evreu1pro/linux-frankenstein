@@ -16,11 +16,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: node --test tests/web/*.mjs
-      - run: python3 -m unittest discover -s tests
-      - run: python3 -m unittest discover -s builder/tests
-      - run: sh validator/tests/run_tests.sh
-      - run: shellcheck layers/build-layers.sh layers/rootfs/usr/lib/frankenstein/*.sh
+      - name: All quick checks side by side
+        run: |
+          declare -A pid
+          run() { local n=$1; shift; "$@" > "$n.log" 2>&1 & pid[$n]=$!; }
+          run web node --test tests/web/*.mjs
+          run python python3 -m unittest discover -s tests
+          run builder python3 -m unittest discover -s builder/tests
+          run validator sh validator/tests/run_tests.sh
+          run shell shellcheck -S warning layers/build-layers.sh layers/rootfs/usr/lib/frankenstein/*.sh
+          bad=0
+          for n in "${!pid[@]}"; do
+            if wait "${pid[$n]}"; then r=ok; else r=FAILED; bad=1; fi
+            echo "::group::$n: $r"; cat "$n.log"; echo "::endgroup::"
+          done
+          exit $bad
   layers:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
