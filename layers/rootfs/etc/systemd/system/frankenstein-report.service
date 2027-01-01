@@ -1,0 +1,9 @@
+[Unit]
+Description=Report what started
+After=systemd-networkd.service dbus.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/frankenstein/report.sh
+[Install]
+WantedBy=multi-user.target

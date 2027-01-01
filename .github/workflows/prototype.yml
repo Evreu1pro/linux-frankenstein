@@ -1,0 +1,77 @@
+name: Build and boot
+on:
+  push:
+    branches: [prototype/layers]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: node --test tests/web/*.mjs
+      - run: python3 -m unittest discover -s tests
+      - run: python3 -m unittest discover -s builder/tests
+      - run: sh validator/tests/run_tests.sh
+      - run: shellcheck layers/build-layers.sh layers/rootfs/usr/lib/frankenstein/*.sh
+  layers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build base and layers in a Debian container
+        run: |
+          mkdir -p dist work
+          docker run --rm --privileged -v "$PWD:/src:ro" -v "$PWD/dist:/out" -v "$PWD/work:/work" \
+            debian:bookworm bash /src/layers/build-layers.sh /out /work
+          sudo chown -R "$USER" dist
+      - uses: actions/upload-artifact@v4
+        with: { name: layers, path: dist/, compression-level: 0, retention-days: 7 }
+  boot:
+    needs: layers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { firmware: bios, layers: "wifi,browser" }
+          - { firmware: uefi, layers: "wifi,browser" }
+          - { firmware: uefi-secure, layers: "wifi,browser" }
+          - { firmware: uefi, layers: "" }
+          - { firmware: bios, layers: "wifi" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: layers, path: dist }
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          sudo apt-get update -qq && sudo apt-get install -qq -y qemu-system-x86 ovmf dosfstools >/dev/null
+      - name: Assemble the stick
+        env: { LAYERS: "${{ matrix.layers }}" }
+        run: |
+          node layers/assemble.mjs dist stick.img ${LAYERS//,/ } | tee image.json
+          LOOP=$(sudo losetup -Pf --show stick.img); sudo fsck.fat -n "${LOOP}p1"; sudo losetup -d "$LOOP"
+      - name: Boot it as a USB stick
+        env: { LAYERS: "${{ matrix.layers }}" }
+        run: python3 layers/boot_test.py stick.img --firmware ${{ matrix.firmware }} --layers "$LAYERS" --out result
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-${{ matrix.firmware }}-${{ matrix.layers || 'base' }}
+          path: |
+            result/result.json
+            result/serial.log
+            result/screen.png
+            image.json
+          retention-days: 14
